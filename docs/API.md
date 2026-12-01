@@ -1,4 +1,4 @@
-# RR Registry – Management API (v1.7.4)
+# RR Registry – Management API (v1.7.5)
 
 > Vygenerováno z `api/spec.json` nástrojem `tools/gen-clients.js` – needitovat ručně.
 
