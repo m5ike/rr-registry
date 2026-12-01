@@ -4,6 +4,11 @@
 // Storage layout:  <data>/repos/<repo>/<name>/packument.json
 //                  <data>/repos/<repo>/<name>/<basename>-<version>.tgz
 // (scoped packages live in <repo>/@scope/<name>/)
+//
+// Ownership: the package's `maintainers` (npm owner ls). The first publisher of a new package becomes its
+// maintainer; new versions, unpublish, version delete, deprecate and dist-tag changes need a maintainer or an
+// administrator. Packages without maintainers belong to administrators. Maintainers manage the list with
+// `npm owner add/rm` or PUT /api/v1/repos/<repo>/owners.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -12,6 +17,7 @@ const { mkdirp, writeAtomic, readJsonFile, rmrf } = require('../util/store');
 const semver = require('../util/semver');
 const tar = require('../util/tar');
 const { checkQuota, assertMutable, invalidate } = require('../policies');
+const { cleanNames } = require('../owners');
 
 const NAME_RE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9._~-][a-z0-9._~-]*$/i;
 
@@ -52,7 +58,7 @@ class NpmRepo {
 
   newDoc(name) {
     const now = new Date().toISOString();
-    return { _id: name, name, description: '', 'dist-tags': {}, versions: {}, time: { created: now, modified: now }, maintainers: [], readme: '' };
+    return { _id: name, name, description: '', 'dist-tags': {}, versions: {}, time: { created: now, modified: now }, maintainers: [], readme: '', _new: true };
   }
 
   names() {
@@ -103,6 +109,32 @@ class NpmRepo {
     return doc;
   }
 
+  // ---------- ownership ----------
+  /** Names of the maintainers of a packument ([] = administrators only). */
+  owners(doc) {
+    return (doc && Array.isArray(doc.maintainers) ? doc.maintainers : []).map((m) => (m && typeof m === 'object' ? m.name : m)).filter(Boolean).map(String);
+  }
+
+  /** May `identity` change the package? (a package that does not exist yet is free for any publisher) */
+  canWrite(identity, doc) {
+    if (!doc) return !!identity && this.app.auth.can(identity, 'publish', this.conf);
+    return this.app.auth.canModify(identity, this.conf, this.owners(doc));
+  }
+
+  requireWrite(identity, doc) {
+    if (!doc) return;
+    this.app.auth.requireOwner(identity, this.conf, this.owners(doc), `package ${doc.name}`);
+  }
+
+  /** Replace the maintainers ([{name, email}] or names); the list cannot become empty. */
+  setMaintainers(doc, list) {
+    const names = cleanNames(list);
+    if (!names.length) throw new HttpError(422, 'a package needs at least one maintainer');
+    const prev = new Map((doc.maintainers || []).map((m) => [m.name, m]));
+    const emails = new Map((Array.isArray(list) ? list : []).filter((m) => m && typeof m === 'object').map((m) => [String(m.name), m.email]));
+    doc.maintainers = names.map((n) => ({ name: n, email: emails.get(n) || (prev.get(n) || {}).email || '' }));
+  }
+
   storeVersion(doc, manifest, tgz, identity) {
     const name = doc.name;
     const version = manifest.version;
@@ -128,8 +160,11 @@ class NpmRepo {
   }
 
   finalize(doc, identity, maintainers) {
+    if (!Array.isArray(doc.maintainers)) doc.maintainers = [];
     if (maintainers && maintainers.length) doc.maintainers = maintainers;
-    else if (identity && !doc.maintainers.some((x) => x.name === identity.name)) doc.maintainers.push({ name: identity.name, email: identity.email || '' });
+    // the first publisher of a new package owns it
+    else if (identity && doc._new && this.app.auth.recordable(identity)) doc.maintainers = [{ name: identity.name, email: identity.email || '' }];
+    delete doc._new;
     const versions = Object.keys(doc.versions);
     if (!doc['dist-tags'].latest || !doc.versions[doc['dist-tags'].latest]) doc['dist-tags'].latest = semver.maxStable(versions);
     for (const [t, v] of Object.entries(doc['dist-tags'])) if (!doc.versions[v]) delete doc['dist-tags'][t];
@@ -141,7 +176,9 @@ class NpmRepo {
     if (!validName(name)) throw new HttpError(400, `invalid package name: ${name}`);
     const atts = body._attachments || {};
     if (!Object.keys(atts).length) return this.updateMetadata(name, body, identity);
-    const doc = this.read(name) || this.newDoc(name);
+    const existing = this.read(name);
+    this.requireWrite(identity, existing);
+    const doc = existing || this.newDoc(name);
     const versions = Object.keys(body.versions || {});
     if (!versions.length) throw new HttpError(400, 'no versions in publish request');
     let lastTgz = null;
@@ -173,7 +210,9 @@ class NpmRepo {
     let pj;
     try { pj = tar.readPackageJson(tgz); } catch (e) { throw new HttpError(400, `invalid package tarball: ${e.message}`); }
     if (!validName(pj.name)) throw new HttpError(400, `invalid package name: ${pj.name}`);
-    const doc = this.read(pj.name) || this.newDoc(pj.name);
+    const existing = this.read(pj.name);
+    this.requireWrite(identity, existing);
+    const doc = existing || this.newDoc(pj.name);
     const m = this.storeVersion(doc, pj, tgz, identity);
     doc['dist-tags'][tag] = pj.version;
     const readme = tar.readReadme(tgz);
@@ -189,6 +228,10 @@ class NpmRepo {
   /** Metadata update (npm deprecate / npm unpublish <pkg>@<ver> / dist-tag changes). */
   updateMetadata(name, body, identity) {
     const doc = this.getPackage(name);
+    this.requireWrite(identity, doc);
+    // `npm owner add/rm` sends the packument with a changed maintainers list
+    const before = JSON.stringify(this.owners(doc));
+    if (Array.isArray(body.maintainers) && JSON.stringify(cleanNames(body.maintainers)) !== before) this.setMaintainers(doc, body.maintainers);
     const removed = body.versions ? Object.keys(doc.versions).filter((v) => !body.versions[v]) : [];
     if (removed.length) assertMutable(this.conf, 'unpublishing versions');
     if (body.versions) {
@@ -207,6 +250,7 @@ class NpmRepo {
     this.write(name, doc);
     if (removed.length) this.app.events.emit('npm.unpublish', { repo: this.conf.name, name, versions: removed }, identity);
     else this.app.events.emit('npm.deprecate', { repo: this.conf.name, name }, identity);
+    if (JSON.stringify(this.owners(doc)) !== before) this.app.audit(identity, 'npm-owners', `${this.conf.name}/${name}: ${this.owners(doc).join(', ')}`);
     return { ok: true, id: name, rev: doc._rev };
   }
 
@@ -221,6 +265,7 @@ class NpmRepo {
 
   deleteVersion(name, version, identity) {
     const doc = this.getPackage(name);
+    this.requireWrite(identity, doc);
     if (!doc.versions[version]) throw new HttpError(404, `version ${version} not found`);
     assertMutable(this.conf, 'deleting versions');
     this.removeVersionFiles(doc, version);
@@ -236,6 +281,7 @@ class NpmRepo {
   unpublish(name, identity) {
     const dir = this.pkgDir(name);
     if (!fs.existsSync(dir)) throw new HttpError(404, `package ${name} not found`);
+    this.requireWrite(identity, this.read(name));
     assertMutable(this.conf, 'unpublishing packages');
     rmrf(dir);
     const parent = path.dirname(dir);
@@ -246,27 +292,30 @@ class NpmRepo {
     return { ok: true };
   }
 
-  setTag(name, tag, version) {
+  setTag(name, tag, version, identity) {
     const doc = this.getPackage(name);
+    this.requireWrite(identity, doc);
     if (!doc.versions[version]) throw new HttpError(404, `version ${version} not found`);
     if (!tag || semver.valid(tag)) throw new HttpError(400, 'invalid tag');
     doc['dist-tags'][tag] = version;
     this.write(name, doc);
-    this.app.events.emit('npm.tag', { repo: this.conf.name, name, tag, version }, null);
+    this.app.events.emit('npm.tag', { repo: this.conf.name, name, tag, version }, identity || null);
     return doc['dist-tags'];
   }
 
-  deleteTag(name, tag) {
+  deleteTag(name, tag, identity) {
     const doc = this.getPackage(name);
+    this.requireWrite(identity, doc);
     if (tag === 'latest') throw new HttpError(400, 'cannot delete the latest tag');
     delete doc['dist-tags'][tag];
     this.write(name, doc);
-    this.app.events.emit('npm.tag', { repo: this.conf.name, name, tag, version: null }, null);
+    this.app.events.emit('npm.tag', { repo: this.conf.name, name, tag, version: null }, identity || null);
     return doc['dist-tags'];
   }
 
-  deprecate(name, version, message) {
+  deprecate(name, version, message, identity) {
     const doc = this.getPackage(name);
+    this.requireWrite(identity, doc);
     const list = version === '*' ? Object.keys(doc.versions) : [version];
     for (const v of list) {
       if (!doc.versions[v]) throw new HttpError(404, `version ${v} not found`);
@@ -274,7 +323,7 @@ class NpmRepo {
       else delete doc.versions[v].deprecated;
     }
     this.write(name, doc);
-    this.app.events.emit('npm.deprecate', { repo: this.conf.name, name, versions: list, message }, null);
+    this.app.events.emit('npm.deprecate', { repo: this.conf.name, name, versions: list, message }, identity || null);
     return { ok: true };
   }
 
@@ -431,7 +480,8 @@ class NpmRepo {
     if (rest[0] === '-') {
       const file = rest[1];
       if (rest[2] === '-rev' && method === 'DELETE') {
-        this.requirePublish(req);
+        const id = this.requirePublish(req);
+        this.requireWrite(id, this.getPackage(name));
         fs.rmSync(path.join(this.pkgDir(name), path.basename(file)), { force: true });
         return sendJson(res, 200, { ok: true });
       }
@@ -489,14 +539,18 @@ class NpmRepo {
         auth.createUser({ name, password: body.password, email: body.email, role: 'publisher' });
         id = { name, role: 'publisher' };
       }
-      // tokens of portal accounts expire, so revoked portal access cannot live on in an .npmrc forever
-      const t = auth.issueToken({ user: id.name, role: id.role, name: 'npm login', kind: 'npm', ttlSeconds: id.via === 'portal-password' ? 30 * 86400 : 0 });
+      // tokens of portal accounts expire (issueToken bounds them), so revoked portal access cannot live on in an .npmrc forever
+      const t = auth.issueToken({ user: id.name, role: id.role, source: id.source || 'local', name: 'npm login', kind: 'npm' });
       this.app.audit(id, 'login', 'npm');
       return sendJson(res, 201, { ok: true, id: `org.couchdb.user:${name}`, token: t.token });
     }
     m = /^\/-\/user\/token\/(.+)$/.exec(p);
     if (m && method === 'DELETE') {
-      auth.revokeToken(decodeURIComponent(m[1]));
+      // `npm logout`: only the token's owner (or an admin) may revoke it
+      const id = auth.require(req, 'user');
+      const rec = auth.findToken(decodeURIComponent(m[1]));
+      if (!rec || (id.role !== 'admin' && !auth.owns(id, rec))) throw new HttpError(404, 'token not found');
+      auth.revokeToken(rec.id);
       return sendJson(res, 200, { ok: true });
     }
     if (p === '/-/v1/search') {
@@ -516,13 +570,13 @@ class NpmRepo {
         if (!doc) throw new NotFoundLocal(`package ${name} not found`);
         return sendJson(res, 200, tag ? { [tag]: doc['dist-tags'][tag] } : doc['dist-tags']);
       }
-      this.requirePublish(req);
+      const id = this.requirePublish(req);
       if (method === 'PUT' || method === 'POST') {
         const body = await readJson(req);
         const version = typeof body === 'string' ? body : body.version;
-        return sendJson(res, 201, { ok: true, 'dist-tags': this.setTag(name, tag, version) });
+        return sendJson(res, 201, { ok: true, 'dist-tags': this.setTag(name, tag, version, id) });
       }
-      if (method === 'DELETE') return sendJson(res, 200, { ok: true, 'dist-tags': this.deleteTag(name, tag) });
+      if (method === 'DELETE') return sendJson(res, 200, { ok: true, 'dist-tags': this.deleteTag(name, tag, id) });
       throw new HttpError(405, 'method not allowed');
     }
     if (p.startsWith('/-/npm/v1/security/')) {

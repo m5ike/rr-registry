@@ -81,6 +81,11 @@ test('default branch: a push of "master" into a repository created with HEAD -> 
   fs.writeFileSync(path.join(src, 'README.md'), '# test\n');
   await git(['add', '.'], src);
   await git(['commit', '-qm', 'init'], src);
+  // only the owner, collaborators and administrators write - alice needs to be a collaborator first
+  const denied = await git(['push', '-q', `${base.replace('http://', 'http://alice:alicepass@')}/git/m5ike/test-sec.git`, 'master'], src);
+  assert.notStrictEqual(denied.code, 0, 'a publisher cannot push into a repository it does not own');
+  assert.match(denied.out, /403/);
+  assert.strictEqual((await api('PUT', `${G('m5ike/test-sec')}/access`, { collaborators: { alice: 'write' } })).status, 200);
   const push = await git(['push', '-q', `${base.replace('http://', 'http://alice:alicepass@')}/git/m5ike/test-sec.git`, 'master'], src);
   assert.strictEqual(push.code, 0, push.out);
   const info = (await api('GET', G('m5ike/test-sec'))).json;

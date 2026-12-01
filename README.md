@@ -95,7 +95,8 @@ rr-web serve --open                                       # Web GUI lokálně
   a tokeny pro upstream. Viz [docs/ROUTING.md](docs/ROUTING.md).
 * **Cache** – vzdálená metadata i tarbally na disku s TTL, odpovědi z cache do vypršení, při výpadku upstreamu stale kopie,
   deduplikace souběžných požadavků, správa přes API.
-* **Uživatelé a tokeny** – role admin/publisher/reader, tokeny (i read-only, s expirací), hlavní `api_token` z menuconfig.
+* **Uživatelé a tokeny** – role admin/publisher/reader, tokeny (i read-only, s expirací), hlavní `api_token` z menuconfig;
+  **vlastnictví** balíčků, image, souborů a git repozitářů – publisher mění jen své položky (viz [docs/USAGE.md](docs/USAGE.md#oprávnění)).
 * **Export a import** – šifrovaný (AES-256-GCM, scrypt) export celého registru nebo vybraných částí včetně klíčů a hesel,
   import s plánem operací v pevném pořadí, kontrolou závislostí, volbou cílových cest (registr nebo workspace),
   přejmenováním repozitářů a vzdáleným importem z jiného serveru se schvalováním operací. Viz [docs/TRANSFER.md](docs/TRANSFER.md).

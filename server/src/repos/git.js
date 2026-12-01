@@ -189,6 +189,8 @@ class GitRepo {
     name = this.checkName(name);
     if (name.toLowerCase() === 'new') throw new HttpError(422, '"new" is a reserved name');
     if (this.exists(name)) throw new HttpError(409, `git repository ${name} already exists`);
+    // publishers create repositories without a namespace or in their own ("<user>/x"), never in another user's
+    if (identity) this.requireCreate(name, identity);
     checkQuota(this);
     const dir = this.repoDir(name);
     const meta = {
@@ -326,7 +328,13 @@ class GitRepo {
       created: m.created,
       importedFrom: m.importedFrom || null,
       protectedBranches: m.protectedBranches || [],
-      mirror: m.mirror ? { ...m.mirror, auth: mask(m.mirror.auth), webhookUrl: base ? `${base}/-/rr/hooks/git/${this.conf.name}/${name}` : undefined } : null,
+      // the webhook secret lets anyone trigger mirror syncs - registry administrators only
+      mirror: m.mirror ? {
+        ...m.mirror,
+        auth: mask(m.mirror.auth),
+        webhookSecret: identity && identity.role === 'admin' && !identity.readonly ? m.mirror.webhookSecret : m.mirror.webhookSecret ? '***' : undefined,
+        webhookUrl: base ? `${base}/-/rr/hooks/git/${this.conf.name}/${name}` : undefined,
+      } : null,
       pushMirrors: (m.pushMirrors || []).map((p) => ({ ...p, auth: mask(p.auth) })),
     };
   }
@@ -628,7 +636,7 @@ class GitRepo {
 
     if (!this.exists(name)) {
       if (write && sub === '/info/refs' && this.conf.autoCreate !== false && name.toLowerCase() !== 'new') {
-        // auto-created repositories of another owner ("bob/x" pushed by alice) need publish rights only
+        // auto-create: names without a namespace or in the pusher's own ("alice/x"), never another user's
         await this.create(name, {}, identity);
       } else {
         throw new NotFoundLocal(`git repository ${name} not found`);

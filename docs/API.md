@@ -64,6 +64,8 @@ Každá operace je dostupná ve všech klientech:
 | `deprecateVersion` | `PUT /api/v1/repos/:repo/packages/:pkg/versions/:version/deprecate` | publish | Označit verzi jako zastaralou {message} (verze * = všechny)<br>body: json | `rr_api_deprecate_version` |
 | `setDistTag` | `PUT /api/v1/repos/:repo/packages/:pkg/dist-tags/:tag` | publish | Nastavit dist-tag {version}<br>body: json | `rr_api_set_dist_tag` |
 | `deleteDistTag` | `DELETE /api/v1/repos/:repo/packages/:pkg/dist-tags/:tag` | publish | Smazat dist-tag | `rr_api_delete_dist_tag` |
+| `getOwners` | `GET /api/v1/repos/:repo/owners` | read | Vlastník a správci položky: npm balíček, docker image nebo položka nejvyšší úrovně generic repozitáře {owner, maintainers, write}<br>query: `item` | `rr_api_get_owners` |
+| `setOwners` | `PUT /api/v1/repos/:repo/owners` | publish | Nastavit / převést vlastníka a správce položky {item, owner, maintainers: [jména]} (administrátor; vlastník a u npm i správci)<br>body: json | `rr_api_set_owners` |
 | `search` | `GET /api/v1/search` | read | Hledat balíčky ve všech npm repozitářích<br>query: `q`, `repo`, `size` | `rr_api_search` |
 
 ## files
@@ -73,9 +75,9 @@ Každá operace je dostupná ve všech klientech:
 | `tree` | `GET /api/v1/repos/:repo/tree` | read | Strom adresářů a souborů repozitáře<br>query: `path`, `depth` | `rr_api_tree` |
 | `stat` | `GET /api/v1/repos/:repo/stat` | read | Informace o souboru/adresáři<br>query: `path` | `rr_api_stat` |
 | `readFile` | `GET /api/v1/repos/:repo/files` | read | Obsah souboru<br>query: `path` | `rr_api_read_file` |
-| `writeFile` | `PUT /api/v1/repos/:repo/files` | admin | Nahrát / přepsat soubor<br>query: `path`<br>body: binary | `rr_api_write_file` |
-| `deleteFile` | `DELETE /api/v1/repos/:repo/files` | admin | Smazat soubor nebo adresář<br>query: `path` | `rr_api_delete_file` |
-| `mkdir` | `POST /api/v1/repos/:repo/dirs` | admin | Vytvořit adresář<br>query: `path` | `rr_api_mkdir` |
+| `writeFile` | `PUT /api/v1/repos/:repo/files` | publish | Nahrát / přepsat soubor (publisher jen ve svých položkách generic repozitáře)<br>query: `path`<br>body: binary | `rr_api_write_file` |
+| `deleteFile` | `DELETE /api/v1/repos/:repo/files` | publish | Smazat soubor nebo adresář (publisher jen ve svých položkách generic repozitáře)<br>query: `path` | `rr_api_delete_file` |
+| `mkdir` | `POST /api/v1/repos/:repo/dirs` | publish | Vytvořit adresář (publisher jen ve svých položkách generic repozitáře)<br>query: `path` | `rr_api_mkdir` |
 
 ## docker
 

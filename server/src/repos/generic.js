@@ -1,14 +1,17 @@
 'use strict';
 // Generic (raw files) repository - any artifacts: archives, wheels, binaries, docs...
 //   GET    /r/<repo>/<path>   download file or list directory (JSON, or HTML for browsers)
-//   PUT    /r/<repo>/<path>   upload file (publish permission)
-//   DELETE /r/<repo>/<path>   delete file or directory (publish permission)
+//   PUT    /r/<repo>/<path>   upload file (publish permission + ownership)
+//   DELETE /r/<repo>/<path>   delete file or directory (publish permission + ownership)
+// Ownership is per top-level entry ("/myapp/1.0/a.tgz" belongs to the owner of "myapp"): the first uploader
+// of a new top-level entry owns it; see owners.js.
 const path = require('path');
 const crypto = require('crypto');
 const { HttpError, NotFoundLocal, send, sendJson, readBody, mimeType } = require('../util/http');
 const { mkdirp } = require('../util/store');
 const files = require('./files');
 const { checkQuota, assertMutable, invalidate } = require('../policies');
+const { genericOwners, topEntry } = require('../owners');
 
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -24,6 +27,61 @@ class GenericRepo {
 
   packagePath() {
     return null;
+  }
+
+  // ---------- ownership (per top-level entry) ----------
+  get ownerStore() {
+    return genericOwners(this.dir);
+  }
+
+  /** Does the top-level entry exist on disk? */
+  entryExists(item) {
+    try { files.stat(this.dir, `/${item}`); return true; } catch { return false; }
+  }
+
+  /** { item, owner, maintainers, owners } of the entry a path belongs to (owner null = administrators). */
+  ownership(rel) {
+    const item = topEntry(rel);
+    if (!item) return { item: null, owner: null, maintainers: [], owners: [] };
+    const r = this.ownerStore.get(item);
+    return { item, owner: r ? r.owner : null, maintainers: r ? r.maintainers : [], owners: this.ownerStore.owners(item) };
+  }
+
+  /**
+   * May `identity` write `rel`? A new top-level entry may be created by any publisher (it becomes theirs);
+   * an existing one only by its owners / maintainers and administrators.
+   */
+  canWrite(identity, rel) {
+    const auth = this.app.auth;
+    if (!identity || !auth.can(identity, 'publish', this.conf)) return false;
+    if (identity.role === 'admin') return true;
+    const o = this.ownership(rel);
+    if (!o.item) return false; // the repository root itself
+    if (!o.owners.length && !this.entryExists(o.item)) return true;
+    return auth.isOwner(identity, o.owners);
+  }
+
+  requireWrite(identity, rel) {
+    if (this.canWrite(identity, rel)) return;
+    const o = this.ownership(rel);
+    this.app.auth.requireOwner(identity, this.conf, o.owners, `${this.conf.name}/${o.item || ''}`);
+  }
+
+  /** Is the top-level entry of `rel` new (no files, no owner record)? */
+  isNewEntry(rel) {
+    const item = topEntry(rel);
+    return !!item && !this.entryExists(item) && !this.ownerStore.get(item);
+  }
+
+  /** After writing a new top-level entry: it becomes the writer's. */
+  claim(rel, identity) {
+    const item = topEntry(rel);
+    if (item) this.ownerStore.claim(item, identity, this.app.auth);
+  }
+
+  /** After a delete: forget entries that are gone. */
+  pruneOwners() {
+    this.ownerStore.prune((item) => this.entryExists(item));
   }
 
   listPackages(q = '') {
@@ -62,6 +120,7 @@ class GenericRepo {
       for (const a of actions) {
         try { files.remove(this.dir, a.target); freedBytes += a.size; } catch { /* already gone */ }
       }
+      this.pruneOwners();
       invalidate(this);
     }
     return { actions, freedBytes };
@@ -93,6 +152,8 @@ class GenericRepo {
     if (method === 'PUT') {
       const id = this.app.auth.require(req, 'publish', this.conf);
       if (this.conf.allowPublish === false) throw new HttpError(403, 'publishing disabled');
+      this.requireWrite(id, rel);
+      const fresh = this.isNewEntry(rel);
       let exists = false;
       try { exists = files.stat(this.dir, rel).type === 'file'; } catch { /* new file */ }
       if (exists) assertMutable(this.conf, 'overwriting files');
@@ -100,6 +161,7 @@ class GenericRepo {
       const data = await readBody(req, this.app.config.maxBody);
       checkQuota(this, data.length);
       const r = files.write(this.dir, rel, data);
+      if (fresh) this.claim(rel, id);
       invalidate(this);
       this.app.audit(id, 'upload', `${this.conf.name}${r.path}`);
       this.app.events.emit('file.upload', { repo: this.conf.name, path: r.path, size: r.size, overwritten: exists }, id);
@@ -107,8 +169,10 @@ class GenericRepo {
     }
     if (method === 'DELETE') {
       const id = this.app.auth.require(req, 'publish', this.conf);
+      this.requireWrite(id, rel);
       assertMutable(this.conf, 'deleting files');
       files.remove(this.dir, rel);
+      this.pruneOwners();
       invalidate(this);
       this.app.audit(id, 'delete', `${this.conf.name}${rel}`);
       this.app.events.emit('file.delete', { repo: this.conf.name, path: rel }, id);

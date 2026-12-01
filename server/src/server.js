@@ -188,6 +188,14 @@ class App {
     if (detailed) info.storage = { dir: h.dir, ...dirSize(h.dir) };
     return info;
   }
+  /** repoInfo() as shown to `identity`: the access list and the storage path are for administrators only. */
+  publicRepoInfo(info, identity) {
+    if (identity && identity.role === 'admin') return info;
+    const out = { ...info };
+    delete out.acl;
+    if (out.storage) out.storage = { bytes: out.storage.bytes, files: out.storage.files };
+    return out;
+  }
   createRepo(body) {
     const name = String(body.name || '');
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) throw new HttpError(400, 'invalid repository name (a-z, 0-9, ._-)');
@@ -377,9 +385,22 @@ class App {
     return { packages: r.packages, published };
   }
 
-  status(base) {
-    const npmRepos = this.listRepos().filter((r) => r.type === 'npm');
+  /**
+   * Server status. Repository names and counts cover only what `identity` may read (anonymous callers: public
+   * repositories) - private repositories are never revealed.
+   */
+  status(base, identity = null) {
+    const admin = !!identity && identity.role === 'admin';
+    const readable = this.listRepos().filter((r) => admin || this.auth.can(identity, 'read', r));
+    const names = new Set(readable.map((r) => r.name));
+    const npmRepos = readable.filter((r) => r.type === 'npm');
+    const count = (r) => {
+      const h = this.repoHandler(r.name);
+      // git: private repositories inside a readable container count only for those who see them
+      return r.type === 'git' && !admin ? h.list('', identity).length : h.names().length;
+    };
     const c = this.cache.stats();
+    const defaultRepo = this.defaultRepoName();
     return {
       name: 'rr-registry',
       title: this.stores.settings.get().title,
@@ -389,12 +410,12 @@ class App {
       uptime: Math.round((Date.now() - this.started) / 1000),
       time: new Date().toISOString(),
       registry: `${base}/`,
-      defaultRepo: this.defaultRepoName(),
-      repos: this.listRepos().length,
-      packages: npmRepos.reduce((n, r) => n + this.repoHandler(r.name).names().length, 0),
+      defaultRepo: names.has(defaultRepo) ? defaultRepo : null,
+      repos: readable.length,
+      packages: npmRepos.reduce((n, r) => n + count(r), 0),
       routes: this.stores.routes.get().length,
-      typeHosts: this.typeHosts.list(base),
-      gitRepos: this.listRepos().filter((r) => r.type === 'git').reduce((n, r) => n + this.repoHandler(r.name).names().length, 0),
+      typeHosts: this.typeHosts.list(base).map((t) => (t.repo && !names.has(t.repo) ? { ...t, repo: null } : t)),
+      gitRepos: readable.filter((r) => r.type === 'git').reduce((n, r) => n + count(r), 0),
       webhooks: this.stores.webhooks.get().length,
       git: gitAvailable() || null,
       features: FEATURES,

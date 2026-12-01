@@ -23,10 +23,17 @@ function createWeb(app) {
   };
   const clientJs = () => fileOr(path.join(c.distDir, 'clients', 'rr-client', 'rr-client.js'));
 
+  /** The caller of a page (portal header, token, Basic auth); anonymous on any error. */
+  function viewer(req) {
+    try { return app.auth.authenticate(req); } catch { return null; }
+  }
+
   function homepage(req) {
     const base = baseUrl(req, c);
     const s = app.stores.settings.get();
-    const st = app.status(base);
+    // only repositories the visitor may read (anonymous: public ones) - names and counts alike
+    const who = viewer(req);
+    const st = app.status(base, who);
     const clients = app.clientList(base);
     const ICON = {
       download: 'M12 3v12M7 10l5 5 5-5M4 20h16',
@@ -45,7 +52,7 @@ function createWeb(app) {
         <div class="row"><a class="btn ghost" href="${esc(p.download)}">${svg(ICON.download, 17)}${esc(p.file)}</a><span class="muted small">${fmtSize(p.size)} · ${esc((p.bin || []).join(', ') || 'knihovna')}</span></div>
       </article>`).join('');
     const repoUrl = (r) => (r.type === 'docker' ? `${base.replace(/^https?:\/\//, '')}/<image>` : r.type === 'git' ? `${base}${r.name === s.gitRepo ? '/git' : `/r/${r.name}`}/<název>.git` : `${base}${r.name === s.defaultRepo ? '/' : `/r/${r.name}/`}`);
-    const repos = app.listRepos().map((r) => `<tr><td><span class="repo-name"><span class="tile ${esc(r.type)}">${svg(ICON[r.type] || ICON.generic, 16)}</span><b>${esc(r.name)}</b>${r.name === s.defaultRepo ? ' <span class="badge">výchozí</span>' : ''}</span></td><td><span class="pill">${esc(r.type)}</span></td><td><code>${esc(repoUrl(r))}</code></td><td class="muted">${esc(r.description)}</td></tr>`).join('');
+    const repos = app.listRepos().filter((r) => (who && who.role === 'admin') || app.auth.can(who, 'read', r)).map((r) => `<tr><td><span class="repo-name"><span class="tile ${esc(r.type)}">${svg(ICON[r.type] || ICON.generic, 16)}</span><b>${esc(r.name)}</b>${r.name === s.defaultRepo ? ' <span class="badge">výchozí</span>' : ''}</span></td><td><span class="pill">${esc(r.type)}</span></td><td><code>${esc(repoUrl(r))}</code></td><td class="muted">${esc(r.description)}</td></tr>`).join('');
     const tpl = fs.readFileSync(path.join(c.webDir, 'home', 'index.html'), 'utf8');
     const vars = {
       TITLE: esc(s.title), VERSION: esc(c.version), BASE: esc(base), HOST: esc(base.replace(/^https?:/, '')), CLIENTS: rows, REPOS: repos,
@@ -64,7 +71,8 @@ function createWeb(app) {
     if (app.ssh && app.ssh.port) cfg.ssh = { port: app.ssh.publicPort || app.ssh.port, host: c.sshPublicHost || '' };
     const th = app.typeHosts.match(req);
     if (th) {
-      const containers = app.listRepos().filter((r) => r.type === th.type).map((r) => r.name);
+      const who = viewer(req);
+      const containers = app.listRepos().filter((r) => r.type === th.type && app.auth.can(who, 'read', r)).map((r) => r.name);
       cfg.typeHost = { type: th.type, repo: th.repo || app.typeHosts.repoFor(th.type), containers, host: th.host, mainUrl: app.typeHosts.mainUrl(req, th) };
     }
     return cfg;

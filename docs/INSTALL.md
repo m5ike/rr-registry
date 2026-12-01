@@ -41,6 +41,7 @@ Interaktivní menu (whiptail/dialog) zapisuje `.env`:
 | `RR_PUBLIC_URL` | veřejná URL (za reverzní proxy), jinak z hlavičky `Host` | – |
 | `RR_ADMIN_USER` / `RR_ADMIN_PASSWORD` | vestavěný administrátor | admin / vygenerováno |
 | `RR_API_TOKEN` | hlavní API token (Bearer) s právy administrátora | vygenerováno |
+| `RR_PORTAL_CREDENTIAL_TTL_DAYS` | nejdelší platnost tokenů a SSH klíčů účtů z AI Tools Portalu (dny) | 30 |
 | `RR_DEFAULT_REPO` | výchozí npm repozitář (kořen `/`) – při prvním startu | npm |
 | `RR_UPSTREAM` | fallback registr pro nenalezené balíčky – při prvním startu | https://registry.npmjs.org |
 | `RR_CACHE_TTL` | výchozí platnost cache metadat (s) | 300 |

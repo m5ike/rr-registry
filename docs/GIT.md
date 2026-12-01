@@ -57,10 +57,15 @@ Klíč serveru (`data/config/ssh_host_ed25519_key`) se vytvoří při prvním st
 
 | | Kdo |
 |---|---|
-| **veřejný** repozitář | čte každý s právem čtení v úložišti, zapisuje role publisher+ |
+| **veřejný** repozitář | čte každý s právem čtení v úložišti; **zapisuje jen vlastník, spolupracovníci a administrátoři** (už ne každý publisher) |
 | **soukromý** repozitář | jen vlastník, spolupracovníci a administrátoři; ostatním se jeví jako neexistující |
 | **vlastník** | `owner/…` z názvu, jinak autor; má práva správce repozitáře (nastavení, přesun, smazání) |
-| **spolupracovníci** | `read` / `write` / `admin` – `PUT …/access {collaborators: {bob: "write"}}` |
+| **spolupracovníci** | `read` / `write` / `admin` – `PUT …/access {collaborators: {bob: "write"}}`; uživatel s rolí reader zůstane jen pro čtení |
+| **zakládání** (API, web, automaticky při push přes HTTPS i SSH) | publisher jen názvy bez jmenného prostoru (`nastroj`) nebo ve vlastním (`<své-jméno>/nastroj`), nikdy v cizím (`bob/x`, `tym/x`); administrátor kdekoli. Totéž platí pro cíl přesunu. |
+
+Repozitář v cizím nebo týmovém jmenném prostoru (`tym/projekt`) založí administrátor a publishery přidá jako
+spolupracovníky. Tajný klíč webhooku pull zrcadla (`mirror.webhookSecret`) vrací API jen administrátorům, ostatním `***`.
+Role a vlastnictví ostatních typů (npm, docker, generic) popisuje [USAGE.md](USAGE.md#oprávnění).
 
 Příklad pro git credential store:
 

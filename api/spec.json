@@ -282,6 +282,26 @@
       "summary": "Smazat dist-tag"
     },
     {
+      "id": "getOwners",
+      "group": "packages",
+      "method": "GET",
+      "path": "/repos/:repo/owners",
+      "auth": "read",
+      "query": [
+        "item"
+      ],
+      "summary": "Vlastník a správci položky: npm balíček, docker image nebo položka nejvyšší úrovně generic repozitáře {owner, maintainers, write}"
+    },
+    {
+      "id": "setOwners",
+      "group": "packages",
+      "method": "PUT",
+      "path": "/repos/:repo/owners",
+      "auth": "publish",
+      "body": "json",
+      "summary": "Nastavit / převést vlastníka a správce položky {item, owner, maintainers: [jména]} (administrátor; vlastník a u npm i správci)"
+    },
+    {
       "id": "search",
       "group": "packages",
       "method": "GET",
@@ -334,34 +354,34 @@
       "group": "files",
       "method": "PUT",
       "path": "/repos/:repo/files",
-      "auth": "admin",
+      "auth": "publish",
       "query": [
         "path"
       ],
       "body": "binary",
-      "summary": "Nahrát / přepsat soubor"
+      "summary": "Nahrát / přepsat soubor (publisher jen ve svých položkách generic repozitáře)"
     },
     {
       "id": "deleteFile",
       "group": "files",
       "method": "DELETE",
       "path": "/repos/:repo/files",
-      "auth": "admin",
+      "auth": "publish",
       "query": [
         "path"
       ],
-      "summary": "Smazat soubor nebo adresář"
+      "summary": "Smazat soubor nebo adresář (publisher jen ve svých položkách generic repozitáře)"
     },
     {
       "id": "mkdir",
       "group": "files",
       "method": "POST",
       "path": "/repos/:repo/dirs",
-      "auth": "admin",
+      "auth": "publish",
       "query": [
         "path"
       ],
-      "summary": "Vytvořit adresář"
+      "summary": "Vytvořit adresář (publisher jen ve svých položkách generic repozitáře)"
     },
     {
       "id": "listImages",

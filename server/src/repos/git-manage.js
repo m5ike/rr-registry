@@ -41,20 +41,43 @@ const manageMixin = {
     return m.createdBy && m.createdBy !== 'system' ? m.createdBy : null;
   },
 
-  /** Permission of a caller in one git repository: 'admin' | 'write' | 'read' | null (no access). */
+  /**
+   * Permission of a caller in one git repository: 'admin' | 'write' | 'read' | null (no access).
+   * Only the owner, collaborators and registry administrators write; other publishers only read public
+   * repositories. Collaborators never get more than the registry role allows (a reader stays read-only).
+   */
   roleIn(name, identity, m = this.meta(name)) {
     const auth = this.app.auth;
     if (!identity) return !m.private && auth.can(null, 'read', this.conf) ? 'read' : null;
     if (identity.role === 'admin' && !identity.readonly) return 'admin';
     const collab = m.collaborators && Object.prototype.hasOwnProperty.call(m.collaborators, identity.name) ? m.collaborators[identity.name] : null;
     const owner = this.ownerOf(name, m) === identity.name;
+    const canPublish = auth.can(identity, 'publish', this.conf);
     let role = null;
-    if (owner) role = auth.can(identity, 'publish', this.conf) ? 'admin' : 'read';
-    if (collab && (!role || LEVEL[collab] > LEVEL[role])) role = collab;
-    if (!role && !m.private) role = auth.can(identity, 'publish', this.conf) ? 'write' : auth.can(identity, 'read', this.conf) ? 'read' : null;
+    if (owner) role = canPublish ? 'admin' : 'read';
+    if (collab && (!role || LEVEL[collab] > LEVEL[role])) role = canPublish ? collab : 'read';
+    if (!role && !m.private) role = auth.can(identity, 'read', this.conf) ? 'read' : null;
     if (role && identity.readonly) role = 'read';
     if (identity.role === 'admin') role = role || 'read';
     return role;
+  },
+
+  /**
+   * May `identity` create (or move a repository to) `name`? Administrators anywhere; publishers names
+   * without a namespace ("tool") or in their own namespace ("<user>/tool") - never in another user's.
+   */
+  canCreate(name, identity) {
+    if (!identity || !this.app.auth.can(identity, 'publish', this.conf)) return false;
+    if (identity.role === 'admin' && !identity.readonly) return true;
+    if (identity.readonly) return false;
+    const n = String(name || '').replace(/^\/+/, '').replace(/\.git$/, '');
+    return !n.includes('/') || n.split('/')[0] === identity.name;
+  },
+
+  requireCreate(name, identity) {
+    if (this.canCreate(name, identity)) return;
+    if (!identity) throw new HttpError(401, 'authentication required');
+    throw new HttpError(403, `forbidden: ${name} is in the namespace of ${String(name).split('/')[0]} - create repositories as "<name>" or "${identity.name}/<name>"`);
   },
 
   /**
@@ -176,6 +199,10 @@ const manageMixin = {
     }
     const newName = target.checkName(body.name || name);
     if (target === this && newName === name) throw fail(422, 'nothing to change: same name and repository');
+    if (identity) target.requireCreate(newName, identity);
+    // the owner stays the same when the namespace changes ("alice/x" -> "x" or another repository)
+    const meta0 = this.meta(name);
+    if (!meta0.owner && this.ownerOf(name, meta0)) { meta0.owner = this.ownerOf(name, meta0); this.saveMeta(name, meta0); }
     if (newName.toLowerCase() === 'new') throw fail(422, '"new" is a reserved name');
     if (target.exists(newName)) throw fail(409, `git repository ${newName} already exists in ${target.conf.name}`);
     if (target !== this) checkQuota(target);

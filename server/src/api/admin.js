@@ -50,6 +50,40 @@ function createHandlers(app) {
   };
   /** Requests on the git type host (git-registry.<domain>) get URLs without /git. */
   const direct = (req, params) => req._typeHostType === 'git' && app.typeHosts.repoFor('git') === params.repo;
+  /** Handler of a repository the caller may write files into (query.path); generic: per-entry ownership. */
+  const filesWrite = (repo, p, identity) => {
+    const h = app.repoHandler(repo);
+    const admin = identity.role === 'admin' && !identity.readonly;
+    if (h.conf.type !== 'generic') {
+      if (!admin) throw new HttpError(403, 'forbidden: only administrators can change files of this repository type');
+      return h;
+    }
+    if (!admin && h.conf.allowPublish === false) throw new HttpError(403, 'publishing disabled');
+    h.requireWrite(identity, p || '/');
+    return h;
+  };
+  /** Owner record of an item: npm package, docker image or generic top-level entry. */
+  const ownersOf = (repo, item, identity) => {
+    const h = app.repoHandler(repo);
+    item = String(item || '').trim();
+    if (!item) throw new HttpError(400, 'item is required (package, image name or top-level path)');
+    if (h.conf.type === 'npm') {
+      const doc = h.getPackage(item);
+      const names = h.owners(doc);
+      return { repo, type: 'npm', item, owner: names[0] || null, maintainers: names.slice(1), owners: names, write: h.canWrite(identity, doc) };
+    }
+    if (h.conf.type === 'docker') {
+      const o = h.ownership(item);
+      return { repo, type: 'docker', ...o, exists: h.imageExists(item), write: h.canWrite(identity, item) };
+    }
+    if (h.conf.type === 'generic') {
+      const o = h.ownership(item);
+      if (!o.item) throw new HttpError(400, 'the repository root has no owner');
+      return { repo, type: 'generic', ...o, exists: h.entryExists(o.item), write: h.canWrite(identity, o.item) };
+    }
+    if (h.conf.type === 'git') throw new HttpError(400, 'git repositories: see GET /repos/:repo/git/:name (owner, collaborators)');
+    throw new HttpError(400, `${h.conf.type} repositories have no item ownership`);
+  };
   const npmRepo = (name) => {
     const h = app.repoHandler(name);
     if (h.conf.type !== 'npm') throw new HttpError(400, `repository ${name} is not an npm repository`);
@@ -58,7 +92,7 @@ function createHandlers(app) {
 
   return {
     // ---- system ----
-    status: ({ req }) => app.status(baseUrl(req, app.config)),
+    status: ({ req, identity }) => app.status(baseUrl(req, app.config), identity),
     getSpec: () => app.spec,
     listClients: ({ req }) => app.clientList(baseUrl(req, app.config)),
     rebuildClients: async ({ identity }) => {
@@ -87,7 +121,7 @@ function createHandlers(app) {
     login: async ({ body }) => {
       const id = await app.auth.checkCredentialsAsync(body.username, body.password);
       if (!id) throw new HttpError(401, 'invalid username or password');
-      const t = app.auth.issueToken({ user: id.name, role: id.role, name: body.tokenName || 'login session', kind: 'session', ttlSeconds: Number(body.ttl) || 12 * 3600 });
+      const t = app.auth.issueToken({ user: id.name, role: id.role, source: id.source || 'local', name: body.tokenName || 'login session', kind: 'session', ttlSeconds: Number(body.ttl) || 12 * 3600 });
       app.audit(id, 'login', 'api');
       return { token: t.token, user: { name: id.name, role: id.role }, expires: t.expires };
     },
@@ -95,7 +129,7 @@ function createHandlers(app) {
       if (identity.tokenId) app.auth.revokeToken(identity.tokenId);
       return { ok: true };
     },
-    whoami: ({ identity }) => ({ name: identity.name, role: identity.role, readonly: !!identity.readonly, via: identity.via, version: app.config.version, features: FEATURES }),
+    whoami: ({ identity }) => ({ name: identity.name, role: identity.role, readonly: !!identity.readonly, via: identity.via, source: identity.source || null, version: app.config.version, features: FEATURES }),
 
     // ---- repositories ----
     // public browser of a repository: design, editor options and public URLs (all three URL masks)
@@ -118,13 +152,13 @@ function createHandlers(app) {
       ];
       return { repo: conf.name, type, config: app.browser.config(conf), meta: app.browser.meta(), urls };
     },
-    listRepos: ({ identity }) => app.listRepos().filter((r) => app.auth.can(identity, 'read', r)).map((r) => app.repoInfo(r.name)),
+    listRepos: ({ identity }) => app.listRepos().filter((r) => app.auth.can(identity, 'read', r)).map((r) => app.publicRepoInfo(app.repoInfo(r.name), identity)),
     createRepo: ({ body, identity }) => {
       const r = app.createRepo(body);
       app.audit(identity, 'create-repo', r.name);
       return r;
     },
-    getRepo: ({ params }) => app.repoInfo(params.repo, true),
+    getRepo: ({ params, identity }) => app.publicRepoInfo(app.repoInfo(params.repo, true), identity),
     updateRepo: ({ params, body, identity }) => {
       const r = app.updateRepo(params.repo, body);
       app.audit(identity, 'update-repo', r.name);
@@ -141,10 +175,14 @@ function createHandlers(app) {
     // ---- packages ----
     listPackages: ({ params, query, identity }) => app.repoHandler(params.repo).listPackages(query.q || '', identity),
     // ---- docker ----
-    listImages: ({ params }) => dockerRepo(params.repo).images(),
+    listImages: ({ params, identity }) => {
+      const h = dockerRepo(params.repo);
+      return h.images().map((i) => ({ ...i, write: h.canWrite(identity, i.name) }));
+    },
     listImageTags: ({ params }) => dockerRepo(params.repo).tagDetails(params.image),
     deleteImageTag: ({ params, identity }) => {
       const h = dockerRepo(params.repo);
+      h.requireWrite(identity, params.image);
       assertMutable(h.conf, 'deleting images');
       h.deleteTag(params.image, params.tag);
       app.events.emit('docker.delete', { repo: params.repo, name: params.image, ref: params.tag }, identity);
@@ -359,9 +397,13 @@ function createHandlers(app) {
       if (!tgz.length) throw new HttpError(400, 'empty body, send the .tgz file');
       return repo.publishTarball(tgz, identity, { tag: query.tag || 'latest' });
     },
-    getPackage: ({ req, params }) => {
+    getPackage: ({ req, params, identity }) => {
       const repo = npmRepo(params.repo);
-      return repo.serialize(repo.getPackage(params.pkg), `${baseUrl(req, app.config)}${app.repoPrefix(params.repo)}`);
+      const doc = repo.getPackage(params.pkg);
+      const out = repo.serialize(doc, `${baseUrl(req, app.config)}${app.repoPrefix(params.repo)}`);
+      // the caller's rights on this package (the web UI hides what it cannot use)
+      out.access = { owners: repo.owners(doc), write: repo.canWrite(identity, doc) };
+      return out;
     },
     deletePackage: ({ params, identity }) => npmRepo(params.repo).unpublish(params.pkg, identity),
     deleteVersion: ({ params, identity }) => npmRepo(params.repo).deleteVersion(params.pkg, params.version, identity),
@@ -376,9 +418,49 @@ function createHandlers(app) {
       if (!data) throw new HttpError(404, 'tarball missing');
       send(res, 200, data, { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="${file}"` });
     },
-    deprecateVersion: ({ params, body }) => npmRepo(params.repo).deprecate(params.pkg, params.version, body.message || ''),
-    setDistTag: ({ params, body }) => npmRepo(params.repo).setTag(params.pkg, params.tag, typeof body === 'string' ? body : body.version),
-    deleteDistTag: ({ params }) => npmRepo(params.repo).deleteTag(params.pkg, params.tag),
+    deprecateVersion: ({ params, body, identity }) => npmRepo(params.repo).deprecate(params.pkg, params.version, body.message || '', identity),
+    setDistTag: ({ params, body, identity }) => npmRepo(params.repo).setTag(params.pkg, params.tag, typeof body === 'string' ? body : body.version, identity),
+    deleteDistTag: ({ params, identity }) => npmRepo(params.repo).deleteTag(params.pkg, params.tag, identity),
+
+    // ---- ownership (npm packages, docker images, generic top-level entries) ----
+    getOwners: ({ params, query, identity }) => ownersOf(params.repo, query.item, identity),
+    setOwners: ({ params, body, identity }) => {
+      const h = app.repoHandler(params.repo);
+      const item = String(body.item || '').trim();
+      if (!item) throw new HttpError(400, 'item is required (package, image name or top-level path)');
+      const cur = ownersOf(params.repo, item, identity);
+      const isAdmin = identity.role === 'admin' && !identity.readonly;
+      // administrators manage everything; the owner (and for npm every maintainer, like `npm owner`) manages
+      // the maintainers, only the owner or an administrator hands the item over to someone else
+      if (!isAdmin) {
+        if (!cur.write) app.auth.requireOwner(identity, h.conf, cur.owners, `${params.repo}/${item}`);
+        if (body.owner !== undefined && String(body.owner || '') !== String(cur.owner || '') && identity.name !== cur.owner) throw new HttpError(403, 'only the owner or an administrator can transfer ownership');
+        if (body.owner !== undefined && !String(body.owner || '').trim()) throw new HttpError(403, 'only an administrator can make an item administrator-owned');
+      }
+      if (h.conf.type === 'npm') {
+        const doc = h.getPackage(item);
+        const names = h.owners(doc);
+        const owner = body.owner !== undefined ? String(body.owner || '').trim() : names[0] || '';
+        const rest = body.maintainers !== undefined ? body.maintainers : names.slice(1);
+        const list = [owner, ...(Array.isArray(rest) ? rest : String(rest).split(','))].filter(Boolean);
+        if (list.length) h.setMaintainers(doc, list);
+        else if (isAdmin) doc.maintainers = [];
+        h.write(item, doc);
+        invalidate(h);
+      } else if (h.conf.type === 'docker') {
+        if (!h.imageExists(item) && !h.ownerStore.get(item) && !isAdmin) throw new HttpError(404, `image ${item} not found`);
+        h.ownerStore.set(item, { owner: body.owner, maintainers: body.maintainers });
+      } else if (h.conf.type === 'generic') {
+        const top = require('../owners').topEntry(item);
+        if (!top || (!h.entryExists(top) && !isAdmin)) throw new HttpError(404, `${item} not found`);
+        h.ownerStore.set(top, { owner: body.owner, maintainers: body.maintainers });
+      } else {
+        throw new HttpError(400, h.conf.type === 'git' ? 'git repositories: use PUT /repos/:repo/git/:name/access (owner, collaborators)' : `${h.conf.type} repositories have no item ownership`);
+      }
+      const r = ownersOf(params.repo, item, identity);
+      app.audit(identity, 'set-owners', `${params.repo}/${r.item}: ${[r.owner, ...r.maintainers].filter(Boolean).join(', ') || 'administrators'}`);
+      return r;
+    },
     search: ({ query, identity }) => {
       const repos = app.listRepos().filter((r) => r.type === 'npm' && (!query.repo || r.name === query.repo) && app.auth.can(identity, 'read', r));
       const objects = [];
@@ -388,35 +470,62 @@ function createHandlers(app) {
     },
 
     // ---- files ----
-    tree: ({ params, query }) => files.tree(app.repoHandler(params.repo).dir, query.path || '/', query.depth || 1),
+    tree: ({ params, query, identity }) => {
+      const h = app.repoHandler(params.repo);
+      const t = files.tree(h.dir, query.path || '/', query.depth || 1);
+      // owners and the caller's write right (generic repositories: per top-level entry)
+      const admin = identity && identity.role === 'admin' && !identity.readonly;
+      const acc = (p) => {
+        if (h.conf.type !== 'generic') return { owner: null, maintainers: [], write: !!admin };
+        const o = h.ownership(p);
+        return { owner: o.owner, maintainers: o.maintainers, write: h.canWrite(identity, p === '/' ? '/' : p) };
+      };
+      if (t.path === '/') {
+        t.access = { owner: null, maintainers: [], write: h.conf.type === 'generic' ? h.app.auth.can(identity, 'publish', h.conf) : !!admin };
+        for (const c of t.children || []) c.access = acc(c.path);
+      } else {
+        t.access = acc(t.path);
+      }
+      return t;
+    },
     stat: ({ params, query }) => files.stat(app.repoHandler(params.repo).dir, query.path || '/'),
     readFile: ({ res, params, query }) => {
       const f = files.read(app.repoHandler(params.repo).dir, query.path);
       send(res, 200, f.data, { 'content-type': mimeType(query.path), 'content-disposition': `inline; filename="${String(query.path).split('/').pop()}"` });
     },
+    // publishers may write into generic repositories (their own top-level entries); everything else is admin-only
     writeFile: async ({ req, params, query, identity }) => {
-      const h = app.repoHandler(params.repo);
+      const h = filesWrite(params.repo, query.path, identity);
+      const fresh = h.isNewEntry ? h.isNewEntry(query.path) : false;
       let exists = false;
       try { exists = files.stat(h.dir, query.path).type === 'file'; } catch { /* new file */ }
       if (exists) assertMutable(h.conf, 'overwriting files');
       const data = await readBody(req, app.config.maxBody);
       checkQuota(h, data.length);
       const r = files.write(h.dir, query.path, data);
+      if (fresh) h.claim(query.path, identity);
       invalidate(h);
       app.audit(identity, 'write-file', `${params.repo}${r.path}`);
       app.events.emit('file.upload', { repo: params.repo, path: r.path, size: r.size, overwritten: exists }, identity);
       return r;
     },
     deleteFile: ({ params, query, identity }) => {
-      const h = app.repoHandler(params.repo);
+      const h = filesWrite(params.repo, query.path, identity);
       assertMutable(h.conf, 'deleting files');
       files.remove(h.dir, query.path);
+      if (h.pruneOwners) h.pruneOwners();
       invalidate(h);
       app.audit(identity, 'delete-file', `${params.repo}${query.path}`);
       app.events.emit('file.delete', { repo: params.repo, path: query.path }, identity);
       return { ok: true };
     },
-    mkdir: ({ params, query }) => files.mkdir(app.repoHandler(params.repo).dir, query.path),
+    mkdir: ({ params, query, identity }) => {
+      const h = filesWrite(params.repo, query.path, identity);
+      const fresh = h.isNewEntry ? h.isNewEntry(query.path) : false;
+      const r = files.mkdir(h.dir, query.path);
+      if (fresh) h.claim(query.path, identity);
+      return r;
+    },
 
     // ---- routes ----
     listRoutes: () => app.router().rules().map(publicRule),
@@ -499,26 +608,32 @@ function createHandlers(app) {
     },
 
     // ---- tokens ----
-    listTokens: ({ identity }) => app.auth.listTokens(identity.role === 'admin' ? null : identity.name),
+    listTokens: ({ identity }) => app.auth.listTokens(identity.role === 'admin' ? null : identity),
+    // A token is bound to the caller's identity (name + source): it never gets the role of a same-named
+    // account of another kind. Tokens of portal accounts carry the current portal role as a ceiling and
+    // expire after RR_PORTAL_CREDENTIAL_TTL_DAYS (default 30).
     createToken: ({ body, identity }) => {
       let user = identity.name;
       let role = identity.role;
+      let source = identity.source || 'local';
       if (body.user && body.user !== identity.name) {
         if (identity.role !== 'admin') throw new HttpError(403, 'only admin can create tokens for other users');
         const u = app.stores.users.get()[body.user];
         if (!u && body.user !== app.config.adminUser) throw new HttpError(404, `user ${body.user} not found`);
         user = body.user;
         role = u ? u.role : 'admin';
+        source = u ? 'local' : 'builtin';
       }
       if (identity.readonly) throw new HttpError(403, 'read-only token cannot create tokens');
-      const t = app.auth.issueToken({ user, role, name: body.name || 'api', readonly: bool(body.readonly), ttlSeconds: Number(body.ttl) || 0 });
-      app.audit(identity, 'create-token', `${t.name} for ${user}`);
+      const notAfter = user === identity.name ? app.auth.parentExpiry(identity) : Infinity;
+      const t = app.auth.issueToken({ user, role, source, name: body.name || 'api', readonly: bool(body.readonly), ttlSeconds: Number(body.ttl) || 0, notAfter });
+      app.audit(identity, 'create-token', `${t.name} for ${user} (${source})`);
       return t;
     },
     revokeToken: ({ params, identity }) => {
       const t = app.stores.tokens.get().find((x) => x.id === params.id);
       if (!t) throw new HttpError(404, 'token not found');
-      if (identity.role !== 'admin' && t.user !== identity.name) throw new HttpError(403, 'forbidden');
+      if (identity.role !== 'admin' && !app.auth.owns(identity, t)) throw new HttpError(403, 'forbidden');
       app.auth.revokeToken(params.id);
       return { ok: true };
     },

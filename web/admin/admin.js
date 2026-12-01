@@ -61,7 +61,31 @@
   const yes = (b) => (b ? '<span class="badge ok">ano</span>' : '<span class="badge off">ne</span>');
   const serverBase = () => (rr.baseUrl || location.origin);
   const registryUrl = (repo, def) => `${serverBase()}${def ? '' : `/r/${repo}`}/`;
-  const isAdmin = () => me && me.role === 'admin';
+  const isAdmin = () => me && me.role === 'admin' && !me.readonly;
+  /** May the user publish at all (admin / publisher, not a read-only token or a guest)? */
+  const canPublish = () => !!me && !me.guest && !me.readonly && (me.role === 'admin' || me.role === 'publisher');
+  /** May the user change an item owned by `owners` (the server decides; this only hides buttons)? */
+  const canEdit = (owners) => isAdmin() || (canPublish() && (owners || []).includes(me.name));
+  const ownerText = (owner, maintainers) => (owner ? `${esc(owner)}${(maintainers || []).length ? ` <span class="muted small">+ ${(maintainers || []).map(esc).join(', ')}</span>` : ''}` : '<span class="muted">administrátoři</span>');
+
+  /** Owner / maintainers dialog (npm package, docker image, generic top-level entry). */
+  function ownersDialog(repo, item, cur, after) {
+    const admin = isAdmin();
+    const owner = cur.owner || '';
+    modal(`<h2>Vlastník – ${esc(item)}</h2>
+      <p class="muted small">Zapisovat (publikovat, mazat, tagovat) smí vlastník, správci a administrátoři. Bez vlastníka patří položka administrátorům.</p>
+      <label>Vlastník <input id="ow" value="${esc(owner)}" ${admin || (me && me.name === cur.owner) ? '' : 'disabled'} placeholder="(administrátoři)"></label>
+      <label>Správci (čárkou) <input id="mt" value="${esc((cur.maintainers || []).join(', '))}" placeholder="jméno, jméno"></label>
+      <div class="row"><span class="spacer"></span><button class="btn" data-close>Zrušit</button><button class="btn primary" id="ok">Uložit</button></div>`, (m, close) => {
+      $('#ok', m).onclick = async () => {
+        const body = { item, maintainers: $('#mt', m).value.split(',').map((x) => x.trim()).filter(Boolean) };
+        if (!$('#ow', m).disabled) body.owner = $('#ow', m).value.trim();
+        await run(() => rr.setOwners(repo, body), 'Vlastnictví uloženo');
+        close();
+        if (after) after(); else route();
+      };
+    });
+  }
   const TYPE_ICON = { npm: 'package', docker: 'image', git: 'git', generic: 'folder', group: 'layers', dir: 'folder', file: 'file' };
   const tile = (type, ic) => `<span class="tile ${esc(type)}">${icon(ic || TYPE_ICON[type] || 'file', 16)}</span>`;
   const cellMain = (type, title, sub, ic) => `<div class="cell-main">${tile(type, ic)}<div class="t"><b>${esc(title)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}</div></div>`;
@@ -831,30 +855,34 @@
         ...(isGroup ? [{ key: 'member', label: 'člen skupiny', value: (p) => p.member }] : []),
       ],
       toolbar: `${repoSelect(repos, repo, true)}
-        <label class="btn small" title="Publikovat .tgz">${icon('upload', 15)}Publikovat .tgz<input type="file" id="upload" accept=".tgz,.tar.gz" multiple class="sr"></label>
-        <label class="dt-select"><span>dist-tag</span><input id="tag" value="latest" style="width:90px;min-height:0;border:0;background:transparent;padding:0 4px"></label>`,
+        ${canPublish() ? `<label class="btn small" title="Publikovat .tgz">${icon('upload', 15)}Publikovat .tgz<input type="file" id="upload" accept=".tgz,.tar.gz" multiple class="sr"></label>
+        <label class="dt-select"><span>dist-tag</span><input id="tag" value="latest" style="width:90px;min-height:0;border:0;background:transparent;padding:0 4px"></label>` : ''}`,
       columns: [
         { key: 'name', label: 'Balíček', render: (p) => cellMain('npm', p.name, p.description) },
         { key: 'version', label: 'Poslední', value: (p) => p.version, render: (p) => `<span class="mono">${esc(p.version)}</span>` },
         { key: 'versions', label: 'Verzí', align: 'right', render: (p) => `<span class="mono">${p.versions}</span>` },
         { key: 'tags', label: 'Tagy', toggle: true, sort: false, render: (p) => Object.entries(p.distTags || {}).filter(([t]) => t !== 'latest').map(([t, ver]) => `<span class="badge warn">${esc(t)} ${esc(ver)}</span>`).join(' ') },
         { key: 'member', label: 'Repozitář', toggle: true, hidden: !isGroup, value: (p) => p.member || repo },
+        { key: 'owner', label: 'Vlastník', toggle: true, value: (p) => ((p.maintainers || [])[0] || {}).name || '', render: (p) => ownerText(((p.maintainers || [])[0] || {}).name, (p.maintainers || []).slice(1).map((m) => m.name)) },
         { key: 'license', label: 'Licence', toggle: true, hidden: true, value: (p) => p.license || '' },
         { key: 'modified', label: 'Změněno', value: (p) => p.modified, render: (p) => when(p.modified), nowrap: true },
         { key: 'act', label: '', sort: false, align: 'right', render: (p) => iconBtn(`data-win="${esc(p.name)}" data-m="${esc(p.member || repo)}"`, 'popout', 'Otevřít v okně') },
       ],
-      actions: [{ label: 'Smazat vybrané', icon: 'trash', danger: true, run: async (sel) => {
-        if (!(await confirmBox(`Smazat ${sel.length} balíčků se všemi verzemi?`))) return;
-        for (const p of sel) await run(() => rr.deletePackage(p.member || repo, p.name));
-        toast(`Smazáno: ${sel.length}`); route();
-      } }],
+      actions: canPublish() ? [{ label: 'Smazat vybrané', icon: 'trash', danger: true, run: async (sel) => {
+        const mine = sel.filter((p) => canEdit((p.maintainers || []).map((m) => m.name)));
+        if (!mine.length) return toast('Žádný z vybraných balíčků nemůžete smazat (nejste vlastník ani správce).', true);
+        if (!(await confirmBox(`Smazat ${mine.length} balíčků se všemi verzemi?${mine.length < sel.length ? ` (${sel.length - mine.length} cizích se přeskočí)` : ''}`))) return;
+        for (const p of mine) await run(() => rr.deletePackage(p.member || repo, p.name));
+        toast(`Smazáno: ${mine.length}`); route();
+      } }] : undefined,
       onRow: (p) => { location.hash = `#/pkg/${enc(p.member || repo)}/${enc(p.name)}`; },
       onRender: (el) => {
         $$('[data-win]', el).forEach((b) => { b.onclick = () => pkgWindow(b.dataset.m, b.dataset.win); });
       },
     });
     $('#repoSel', v).onchange = (e) => { location.hash = `#/packages/${enc(e.target.value)}`; };
-    $('#upload', v).onchange = async (e) => {
+    const up = $('#upload', v);
+    if (up) up.onchange = async (e) => {
       for (const f of e.target.files) await run(async () => rr.uploadPackage(repo, await readFile(f), { tag: $('#tag', v).value }), `Publikováno: ${f.name}`);
       route();
     };
@@ -866,19 +894,23 @@
     const versions = Object.keys(d.versions);
     const reg = registryUrl(repo, (await rr.getRepo(repo)).default);
     const latest = d['dist-tags'].latest;
+    // the server says whether the caller owns / maintains the package (or is an administrator)
+    const access = d.access || { owners: (d.maintainers || []).map((m) => m.name), write: canEdit((d.maintainers || []).map((m) => m.name)) };
+    const w = !!access.write;
     const v = setView(name, `
       <div class="row"><a class="btn small ghost" href="#/packages/${enc(repo)}">${icon('up', 15)}Balíčky v ${esc(repo)}</a><span class="spacer"></span>
         <button type="button" class="btn small" id="winPkg">${icon('popout', 15)}Otevřít v okně</button>
-        <button type="button" class="btn small danger" id="delPkg">${icon('trash', 15)}Smazat balíček</button></div>
+        ${w ? `<button type="button" class="btn small" id="ownPkg">${icon('users', 15)}Vlastník a správci</button>
+        <button type="button" class="btn small danger" id="delPkg">${icon('trash', 15)}Smazat balíček</button>` : ''}</div>
       <div class="kpis">
         <article class="kpi"><div class="kpi-top"><span class="tile npm">${icon('package', 18)}</span>Poslední verze</div><div class="kpi-v">${esc(latest)}</div><div class="kpi-d">${when(d.time[latest])}</div></article>
         <article class="kpi"><div class="kpi-top"><span class="tile git">${icon('tag', 18)}</span>Verzí</div><div class="kpi-v">${versions.length}</div><div class="kpi-d">${Object.keys(d['dist-tags']).length} dist-tagů</div></article>
-        <article class="kpi"><div class="kpi-top"><span class="tile docker">${icon('users', 18)}</span>Správci</div><div class="kpi-v" style="font-size:20px">${(d.maintainers || []).map((m) => esc(m.name)).join(', ') || '–'}</div><div class="kpi-d">vytvořeno ${when(d.time.created)}</div></article>
+        <article class="kpi"><div class="kpi-top"><span class="tile docker">${icon('users', 18)}</span>Vlastník a správci</div><div class="kpi-v" style="font-size:20px">${ownerText(access.owners[0], access.owners.slice(1))}</div><div class="kpi-d">vytvořeno ${when(d.time.created)}${w ? '' : ' · jen čtení'}</div></article>
       </div>
       <div class="card"><h2>${icon('terminal', 17)}Instalace</h2><p class="muted" style="margin:0 0 10px">${esc(d.description)}</p><pre>npm install ${esc(d.name)} --registry ${esc(reg)}</pre></div>
       <div class="card"><h2>${icon('tag', 17)}Dist-tagy</h2>
-        <div class="row">${Object.entries(d['dist-tags']).map(([t, ver]) => `<span class="badge warn">${esc(t)} → ${esc(ver)}${t !== 'latest' ? ` <a href="#" data-untag="${esc(t)}" aria-label="Smazat tag ${esc(t)}">${icon('x', 12)}</a>` : ''}</span>`).join(' ')}</div>
-        <div class="row" style="margin-top:12px"><input id="tagName" placeholder="tag (např. beta)" style="width:180px"><select id="tagVer" style="width:180px">${versions.slice().reverse().map((x) => `<option>${esc(x)}</option>`).join('')}</select><button class="btn" id="setTag">Nastavit tag</button></div>
+        <div class="row">${Object.entries(d['dist-tags']).map(([t, ver]) => `<span class="badge warn">${esc(t)} → ${esc(ver)}${t !== 'latest' && w ? ` <a href="#" data-untag="${esc(t)}" aria-label="Smazat tag ${esc(t)}">${icon('x', 12)}</a>` : ''}</span>`).join(' ')}</div>
+        ${w ? `<div class="row" style="margin-top:12px"><input id="tagName" placeholder="tag (např. beta)" style="width:180px"><select id="tagVer" style="width:180px">${versions.slice().reverse().map((x) => `<option>${esc(x)}</option>`).join('')}</select><button class="btn" id="setTag">Nastavit tag</button></div>` : ''}
       </div>
       <div id="vt"></div>
       <div class="card"><h2>${icon('file', 17)}README</h2><pre style="white-space:pre-wrap">${esc(d.readme || '(bez README)')}</pre></div>
@@ -893,7 +925,7 @@
         { key: 'size', label: 'Velikost', align: 'right', value: (r) => r.m.dist.size || 0, render: (r) => `<span class="mono">${fmtBytes(r.m.dist.size)}</span>` },
         { key: 'user', label: 'Publikoval', toggle: true, value: (r) => (r.m._npmUser || {}).name || '' },
         { key: 'dep', label: 'Stav', value: (r) => (r.m.deprecated ? 1 : 0), render: (r) => (r.m.deprecated ? `<span class="badge off" title="${esc(r.m.deprecated)}">deprecated</span>` : '<span class="badge ok">aktivní</span>') },
-        { key: 'act', label: '', sort: false, align: 'right', render: (r) => `${iconBtn(`data-dl="${esc(r.ver)}"`, 'download', 'Stáhnout tgz')}${iconBtn(`data-dep="${esc(r.ver)}"`, 'alert', 'Deprecate')}${iconBtn(`data-delv="${esc(r.ver)}"`, 'trash', 'Smazat verzi', 'danger')}` },
+        { key: 'act', label: '', sort: false, align: 'right', render: (r) => `${iconBtn(`data-dl="${esc(r.ver)}"`, 'download', 'Stáhnout tgz')}${w ? `${iconBtn(`data-dep="${esc(r.ver)}"`, 'alert', 'Deprecate')}${iconBtn(`data-delv="${esc(r.ver)}"`, 'trash', 'Smazat verzi', 'danger')}` : ''}` },
       ],
       onRender: (el) => {
         $$('[data-dl]', el).forEach((b) => { b.onclick = async () => download(await run(() => rr.downloadTarball(repo, name, b.dataset.dl)), `${name.split('/').pop()}-${b.dataset.dl}.tgz`); });
@@ -907,8 +939,11 @@
       },
     });
     $('#winPkg', v).onclick = () => pkgWindow(repo, name);
-    $('#delPkg', v).onclick = async () => { if (await confirmBox(`Smazat ${name} se všemi verzemi?`)) { await run(() => rr.deletePackage(repo, name), 'Smazáno'); location.hash = `#/packages/${enc(repo)}`; } };
-    $('#setTag', v).onclick = async () => { await run(() => rr.setDistTag(repo, name, $('#tagName', v).value, { version: $('#tagVer', v).value }), 'Tag nastaven'); route(); };
+    if (w) {
+      $('#ownPkg', v).onclick = () => ownersDialog(repo, name, { owner: access.owners[0] || '', maintainers: access.owners.slice(1) });
+      $('#delPkg', v).onclick = async () => { if (await confirmBox(`Smazat ${name} se všemi verzemi?`)) { await run(() => rr.deletePackage(repo, name), 'Smazáno'); location.hash = `#/packages/${enc(repo)}`; } };
+      $('#setTag', v).onclick = async () => { await run(() => rr.setDistTag(repo, name, $('#tagName', v).value, { version: $('#tagVer', v).value }), 'Tag nastaven'); route(); };
+    }
     $$('[data-untag]', v).forEach((a) => { a.onclick = async (e) => { e.preventDefault(); await run(() => rr.deleteDistTag(repo, name, a.dataset.untag), 'Tag smazán'); route(); }; });
     return v;
   };
@@ -929,22 +964,29 @@
       </div>
       <div id="t"></div>`, 'folder');
     const rows = (t.children || []).map((c) => ({ ...c, ext: c.type === 'dir' ? 'adresáře' : (c.name.includes('.') ? c.name.split('.').pop().toLowerCase() : 'bez přípony') }));
+    // write rights come from the server: per top-level entry in generic repositories, otherwise admins only
+    const here = t.access || { write: isAdmin() };
+    const rw = (r) => !!(r.access ? r.access.write : here.write);
+    const isGeneric = (repos.find((r) => r.name === repo) || {}).type === 'generic';
     table('#t', {
       id: 'files', rows, rowKey: (r) => r.name, placeholder: 'Hledat v adresáři…', sort: { key: 'name', dir: 1 }, group: 'type',
       groups: [{ key: 'type', label: 'druh', value: (r) => (r.type === 'dir' ? 'adresáře' : 'soubory') }, { key: 'ext', label: 'přípona', value: (r) => r.ext }, { key: 'age', label: 'stáří', value: (r) => age(r.modified) }],
       empty: 'Prázdný adresář.',
-      toolbar: `${repoSelect(repos, repo)}<label class="btn small">${icon('upload', 15)}Nahrát<input type="file" id="up" multiple class="sr"></label><button type="button" class="btn small" id="mk">${icon('plus', 15)}Adresář</button>`,
+      toolbar: `${repoSelect(repos, repo)}${here.write ? `<label class="btn small">${icon('upload', 15)}Nahrát<input type="file" id="up" multiple class="sr"></label><button type="button" class="btn small" id="mk">${icon('plus', 15)}Adresář</button>` : ''}${isGeneric && path !== '/' && here.owner !== undefined ? `<span class="small muted">vlastník: ${ownerText(here.owner, here.maintainers)}</span>${canEdit([here.owner, ...(here.maintainers || [])]) ? iconBtn('id="ownDir"', 'users', 'Vlastník a správci') : ''}` : ''}`,
       columns: [
         { key: 'name', label: 'Název', render: (r) => cellMain(r.type === 'dir' ? 'git' : 'x', r.name, r.type === 'dir' ? 'adresář' : '', r.type === 'dir' ? 'folder' : 'file') },
+        ...(isGeneric && path === '/' ? [{ key: 'owner', label: 'Vlastník', toggle: true, value: (r) => (r.access && r.access.owner) || '', render: (r) => ownerText(r.access && r.access.owner, r.access && r.access.maintainers) }] : []),
         { key: 'size', label: 'Velikost', align: 'right', value: (r) => (r.type === 'dir' ? -1 : r.size), render: (r) => (r.type === 'dir' ? '' : `<span class="mono">${fmtBytes(r.size)}</span>`) },
         { key: 'modified', label: 'Změněno', value: (r) => r.modified, render: (r) => when(r.modified) },
-        { key: 'act', label: '', sort: false, align: 'right', render: (r) => `${r.type === 'file' ? `${iconBtn(`data-view="${esc(r.name)}"`, 'popout', 'Náhled v okně')}${iconBtn(`data-get="${esc(r.name)}"`, 'download', 'Stáhnout')}` : ''}${iconBtn(`data-rm="${esc(r.name)}"`, 'trash', 'Smazat', 'danger')}` },
+        { key: 'act', label: '', sort: false, align: 'right', render: (r) => `${r.type === 'file' ? `${iconBtn(`data-view="${esc(r.name)}"`, 'popout', 'Náhled v okně')}${iconBtn(`data-get="${esc(r.name)}"`, 'download', 'Stáhnout')}` : ''}${isGeneric && path === '/' && r.access && canEdit([r.access.owner, ...(r.access.maintainers || [])]) ? iconBtn(`data-own="${esc(r.name)}"`, 'users', 'Vlastník a správci') : ''}${rw(r) ? iconBtn(`data-rm="${esc(r.name)}"`, 'trash', 'Smazat', 'danger') : ''}` },
       ],
-      actions: [{ label: 'Smazat vybrané', icon: 'trash', danger: true, run: async (sel) => {
-        if (!(await confirmBox(`Smazat ${sel.length} položek?`))) return;
-        for (const r of sel) await run(() => rr.deleteFile(repo, { path: full(r.name) }));
-        toast(`Smazáno: ${sel.length}`); route();
-      } }],
+      actions: rows.some(rw) ? [{ label: 'Smazat vybrané', icon: 'trash', danger: true, run: async (sel) => {
+        const mine = sel.filter(rw);
+        if (!mine.length) return toast('Vybrané položky vám nepatří.', true);
+        if (!(await confirmBox(`Smazat ${mine.length} položek?${mine.length < sel.length ? ` (${sel.length - mine.length} cizích se přeskočí)` : ''}`))) return;
+        for (const r of mine) await run(() => rr.deleteFile(repo, { path: full(r.name) }));
+        toast(`Smazáno: ${mine.length}`); route();
+      } }] : undefined,
       onRow: (r) => {
         if (r.type === 'dir') location.hash = `${link(parts.length)}${parts.length ? '/' : ''}${enc(r.name)}`;
         else viewFile(repo, full(r.name));
@@ -953,9 +995,15 @@
         $$('[data-view]', el).forEach((b) => { b.onclick = () => viewFile(repo, full(b.dataset.view)); });
         $$('[data-get]', el).forEach((b) => { b.onclick = async () => download(await run(() => rr.readFile(repo, { path: full(b.dataset.get) })), b.dataset.get); });
         $$('[data-rm]', el).forEach((b) => { b.onclick = async () => { if (await confirmBox(`Smazat ${full(b.dataset.rm)}?`)) { await run(() => rr.deleteFile(repo, { path: full(b.dataset.rm) }), 'Smazáno'); route(); } }; });
+        $$('[data-own]', el).forEach((b) => {
+          b.onclick = () => { const r = rows.find((x) => x.name === b.dataset.own); ownersDialog(repo, r.name, { owner: r.access.owner || '', maintainers: r.access.maintainers || [] }); };
+        });
       },
     });
     $('#repoSel', v).onchange = (e) => { location.hash = `#/files/${enc(e.target.value)}`; };
+    const od = $('#ownDir', v);
+    if (od) od.onclick = () => ownersDialog(repo, parts[0], { owner: here.owner || '', maintainers: here.maintainers || [] });
+    if (!here.write) return v;
     $('#up', v).onchange = async (e) => {
       for (const f of e.target.files) await run(async () => rr.writeFile(repo, await readFile(f), { path: full(f.name) }), `Nahráno: ${f.name}`);
       route();
@@ -983,9 +1031,11 @@
     const image = rest.length ? rest.join('/') : '';
     const host = location.host;
     if (image) {
-      const tags = await rr.listImageTags(repo.name, image);
+      const [tags, own] = await Promise.all([rr.listImageTags(repo.name, image), rr.getOwners(repo.name, { item: image }).catch(() => ({ owner: null, maintainers: [], write: isAdmin() }))]);
+      const w = !!own.write;
       const v = setView(image, `
-        <div class="row"><a class="btn small ghost" href="#/images/${enc(repo.name)}">${icon('up', 15)}Image</a></div>
+        <div class="row"><a class="btn small ghost" href="#/images/${enc(repo.name)}">${icon('up', 15)}Image</a><span class="spacer"></span>
+          <span class="small muted">vlastník: ${ownerText(own.owner, own.maintainers)}</span>${w ? `<button type="button" class="btn small" id="ownImg">${icon('users', 15)}Vlastník a správci</button>` : ''}</div>
         <div class="card"><h2>${icon('terminal', 17)}Stažení</h2><pre>docker pull ${esc(host)}/${esc(image)}:${esc(tags[0] ? tags[0].tag : 'latest')}</pre></div>
         <div id="t"></div>`, 'image');
       table('#t', {
@@ -997,7 +1047,7 @@
           { key: 'mediaType', label: 'Typ', toggle: true, render: (t) => `<span class="small muted">${esc((t.mediaType || '').replace('application/vnd.', ''))}</span>` },
           { key: 'size', label: 'Velikost', align: 'right', render: (t) => `<span class="mono">${fmtBytes(t.size)}</span>` },
           { key: 'created', label: 'Vytvořen', render: (t) => when(t.created) },
-          { key: 'act', label: '', sort: false, align: 'right', render: (t) => iconBtn(`data-del="${esc(t.tag)}"`, 'trash', 'Smazat tag', 'danger') },
+          { key: 'act', label: '', sort: false, align: 'right', render: (t) => (w ? iconBtn(`data-del="${esc(t.tag)}"`, 'trash', 'Smazat tag', 'danger') : '') },
         ],
         onRender: (el) => {
           $$('[data-del]', el).forEach((b) => {
@@ -1009,6 +1059,8 @@
           });
         },
       });
+      const ob = $('#ownImg', v);
+      if (ob) ob.onclick = () => ownersDialog(repo.name, image, own);
       return v;
     }
     const images = await rr.listImages(repo.name);
@@ -1020,6 +1072,7 @@
       empty: 'Zatím žádné image.',
       columns: [
         { key: 'name', label: 'Image', render: (i) => cellMain('docker', i.name, `${esc(host)}/${i.name}`) },
+        { key: 'owner', label: 'Vlastník', toggle: true, value: (i) => i.owner || '', render: (i) => ownerText(i.owner, i.maintainers) },
         { key: 'tags', label: 'Tagů', align: 'right', render: (i) => `<span class="mono">${i.tags}</span>` },
         { key: 'size', label: 'Velikost (latest)', align: 'right', render: (i) => `<span class="mono">${fmtBytes(i.size)}</span>` },
         { key: 'updated', label: 'Aktualizace', render: (i) => when(i.updated) },
@@ -1836,7 +1889,12 @@ curl -fsSL ${esc(base)}/install.sh | bash -s -- rr_bash-cli    # jen bash CLI</p
         me = await rr.whoami();
       } catch (e) {
         LS.set('token', '');
-        return showLogin(e.status === 401 ? '' : e.message);
+        // a stale token behind the portal: continue as the portal user (signed header)
+        if (e.status === 401 && CFG.portal) {
+          makeClient(TH ? '' : LS.get('server'), '');
+          me = await rr.whoami().catch(() => null);
+          if (!me || me.via !== 'portal') { me = null; return showLogin(); }
+        } else return showLogin(e.status === 401 ? '' : e.message);
       }
     }
     $('#login').classList.add('hidden');

@@ -38,7 +38,7 @@ class Portal {
     if (sig.length !== expect.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect))) return null;
     if (Math.abs(Date.now() / 1000 - Number(ts)) > maxSkewSec) return null;
     if (!user || !ROLES.includes(role)) return null;
-    return { name: user, role, via: 'portal' };
+    return { name: user, role, source: 'portal', via: 'portal' };
   }
 
   /** Check user/password against the portal; resolves an identity or null. Cached briefly. */
@@ -50,7 +50,7 @@ class Portal {
     let id = null;
     try {
       const r = await post(`${this.url}/_portal/api/auth/verify`, { username: user, password }, { authorization: `PortalApp ${this.appId} ${this.key}` });
-      if (r.status === 200 && ROLES.includes(r.body.role)) id = { name: r.body.user, role: r.body.role, via: 'portal-password' };
+      if (r.status === 200 && ROLES.includes(r.body.role)) id = { name: r.body.user, role: r.body.role, source: 'portal', via: 'portal-password' };
       else if (r.status >= 500 || r.status === 0) {
         if (this.log) this.log.warn(`portal credential check failed: HTTP ${r.status}`);
         return null; // do not cache outages

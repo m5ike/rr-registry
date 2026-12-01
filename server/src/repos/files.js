@@ -4,6 +4,10 @@ const fs = require('fs');
 const path = require('path');
 const { HttpError } = require('../util/http');
 const { safeJoin, mkdirp, writeAtomic, rmrf } = require('../util/store');
+const { GENERIC_OWNERS_FILE } = require('../owners');
+
+/** Bookkeeping files in the root of a repository directory: never listed, read or written by clients. */
+const HIDDEN = new Set([GENERIC_OWNERS_FILE]);
 
 function info(root, full) {
   const st = fs.statSync(full);
@@ -18,7 +22,10 @@ function info(root, full) {
 }
 
 function resolve(root, rel) {
-  return safeJoin(root, rel);
+  const full = safeJoin(root, rel);
+  const first = path.relative(path.resolve(root), full).split(path.sep)[0];
+  if (first && HIDDEN.has(first)) throw new HttpError(404, `path ${rel} not found`);
+  return full;
 }
 
 function stat(root, rel) {
@@ -36,8 +43,9 @@ function tree(root, rel = '/', depth = 1) {
   const walk = (p, d) => {
     const node = info(root, p);
     if (node.type === 'dir' && d > 0) {
+      const top = path.resolve(p) === path.resolve(root);
       node.children = fs.readdirSync(p)
-        .filter((n) => !n.endsWith('.tmp'))
+        .filter((n) => !n.endsWith('.tmp') && !(top && HIDDEN.has(n)))
         .sort()
         .map((n) => walk(path.join(p, n), d - 1))
         .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1));
@@ -82,4 +90,4 @@ function remove(root, rel) {
   }
 }
 
-module.exports = { tree, stat, read, write, mkdir, remove };
+module.exports = { tree, stat, read, write, mkdir, remove, HIDDEN };

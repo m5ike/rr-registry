@@ -6,6 +6,7 @@
   "version": "1.7.4",
   "description": "Private npm, Docker/OCI and git registry with caching proxy, generic repositories and admin UI. Every repository type is also served on its own host ({type}-registry.<domain>).",
   "category": "devtools",
+  "entry": "/admin/",
   "icon": "web/assets/logo.svg",
   "compat": {
     "portal": ">=1.1.0 <2.0.0"
@@ -66,12 +67,12 @@
       {
         "id": "admin",
         "label": "Administrator",
-        "description": "Full administration: repositories, users, tokens, settings"
+        "description": "Full administration: repositories, users, tokens, settings, ownership of every package, image, file and git repository"
       },
       {
         "id": "publisher",
         "label": "Publisher",
-        "description": "Read and publish packages, images and git pushes"
+        "description": "Read everything readable; publish and change only own packages, images, files and git repositories (or where added as maintainer / collaborator)"
       },
       {
         "id": "reader",

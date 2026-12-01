@@ -37,7 +37,7 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://HOST:4873/r/files/app/ap
 
 ```bash
 git remote add rr http://HOST:4873/git/tym/projekt.git
-git push rr main                      # repozitář se vytvoří (role publisher+)
+git push rr main                      # repozitář se vytvoří (publisher jen „název“ nebo „<své-jméno>/název“)
 git clone http://HOST:4873/git/tym/projekt.git
 rr git github git moje-org --token ghp_xxx           # zrcadla všech repozitářů organizace
 rr git push-mirror add git tym/projekt https://github.com/firma/projekt.git --token ghp_xxx --create
@@ -60,6 +60,7 @@ curl http://localhost:4873/v2/tym/moje-image/tags/list
 ```
 
 * Čtení je anonymní, pokud je repozitář veřejný a `anonymousRead` zapnuté; push vyžaduje roli publisher nebo admin.
+  Nový název image patří tomu, kdo ho pushne první; do cizích image pushuje jen vlastník, správce nebo admin.
 * Docker bez TLS povolí jen `localhost` – pro jiné hosty použijte HTTPS reverse proxy nebo `insecure-registries`
   v konfiguraci Docker démona.
 * Bloby (vrstvy) se ukládají jednou a sdílí mezi image. Smazání tagu data neuvolní – spusťte garbage collection
@@ -131,13 +132,35 @@ V prohlížeči: `<script src="http://HOST:4873/static/rr-client.js"></script>` 
 
 `http://HOST:4873/admin/` – přihlášení jménem/heslem nebo tokenem. Sekce: Přehled, Repozitáře, Balíčky,
 Soubory, Hledání, Směrování (včetně testu pravidel), Cache, Uživatelé, Tokeny, Nastavení (pluginy), Logy, Klienti.
-Uživatelé s rolí publisher/reader vidí jen sekce, na které mají oprávnění.
+Uživatelé s rolí publisher/reader vidí jen sekce, na které mají oprávnění, a tlačítka pro změny (mazání,
+deprecate, dist-tagy, nahrávání) jen u položek, které smějí měnit. Přes AI Tools Portal se aplikace otevře rovnou
+v `/admin/` přihlášená účtem z portálu.
 
 ## Oprávnění
 
-| Role | Čtení | Publikace (npm, generic PUT) | Správa (repozitáře, pravidla, uživatelé, soubory přes API) |
+| Role | Čtení | Publikace a změny (npm, docker, generic, git) | Správa (repozitáře, pravidla, uživatelé, nastavení) |
 |---|---|---|---|
-| anonym | ano, pokud `anonymousRead` a repozitář `public` | ne | ne |
+| anonym | ano, pokud `anonymousRead` a repozitář `public` (úvodní stránka a `/api/v1/status` ukazují jen veřejné repozitáře) | ne | ne |
 | reader / read-only token | ano | ne | ne |
-| publisher | ano | ano | ne |
-| admin, `RR_API_TOKEN` | ano | ano | ano |
+| publisher | ano | **jen vlastní položky** (je vlastník, správce nebo spolupracovník) a nové položky, které tím získá | ne |
+| admin, `RR_API_TOKEN` | ano | vše, včetně předání vlastnictví | ano |
+
+**Vlastnictví.** Kdo položku vytvoří první, je její vlastník; ostatní publisheři ji jen čtou.
+
+| Typ | Položka | Vlastník / správci |
+|---|---|---|
+| npm | balíček | první publikující; `maintainers` (`npm owner add/rm`) – nové verze, unpublish, smazání verze, deprecate, dist-tagy |
+| docker | název image (`tym/app`) | první, kdo ho pushne – push, mazání tagů a manifestů |
+| generic | **položka nejvyšší úrovně** (`/app/1.0/a.zip` patří vlastníkovi `app`) | první nahrávající – nahrání, přepis i mazání čehokoli pod ní |
+| git | repozitář | vlastník (`<vlastník>/…` nebo autor) a spolupracovníci; publisher zakládá jen `název` nebo `<své-jméno>/název` |
+
+* Položky bez vlastníka (z doby před zavedením vlastnictví) patří administrátorům; vlastníka nastaví administrátor:
+  `PUT /api/v1/repos/<repo>/owners {"item": "app", "owner": "alice", "maintainers": ["bob"]}`
+  (Web GUI → balíček / image / soubory → *Vlastník a správci*), `GET /api/v1/repos/<repo>/owners?item=app` ho ukáže.
+* Vlastník přidává správce a může položku předat; správci npm balíčku spravují seznam jako `npm owner`.
+* Správa souborů přes API (`PUT/DELETE /api/v1/repos/<repo>/files`, `POST …/dirs`) je pro publishery povolená jen
+  v generic repozitářích a jen ve vlastních položkách; ostatní typy úložišť mění jen administrátor.
+* Tokeny a SSH klíče jsou svázané s druhem účtu (`builtin` / `local` / `portal`): účet z portálu se jménem `admin`
+  nebo jménem místního uživatele nikdy nezíská jejich roli. Tokeny a klíče účtů z portálu platí nejvýš 30 dní
+  (`RR_PORTAL_CREDENTIAL_TTL_DAYS`) a nikdy nemají vyšší roli než při vydání – viz [PORTAL.md](PORTAL.md).
+* Odvolání tokenu přes `npm logout` (`DELETE /-/user/token/…`) smí jen vlastník tokenu nebo admin.

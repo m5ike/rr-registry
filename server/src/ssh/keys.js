@@ -1,8 +1,10 @@
 'use strict';
 // SSH public keys of users (git over SSH). Stored in <data>/config/sshkeys.json:
-//   [{ id, user, role, title, type, key, fingerprint, created, lastUsed }]
-// `role` is a snapshot for accounts that do not live in the registry (AI Tools Portal users); local users
-// always get their current role.
+//   [{ id, user, source, role, title, type, key, fingerprint, created, expires, lastUsed }]
+// `source` (builtin | local | portal) binds the key to one kind of account, so a portal account never gets
+// the role of a same-named local user or of the built-in admin. Local users always get their current role;
+// keys of portal accounts keep the role snapshot taken when they were added (never more) and expire after
+// RR_PORTAL_CREDENTIAL_TTL_DAYS (default 30) - see Auth.credentialIdentity().
 const crypto = require('crypto');
 const path = require('path');
 const { HttpError } = require('../util/http');
@@ -50,7 +52,12 @@ class SshKeys {
   }
 
   view(k) {
-    return { id: k.id, user: k.user, title: k.title, type: k.type, fingerprint: k.fingerprint, key: k.key, created: k.created, lastUsed: k.lastUsed || null };
+    const auth = this.app.auth;
+    const exp = auth.credentialExpires(k);
+    return {
+      id: k.id, user: k.user, source: auth.sourceOf(k), title: k.title, type: k.type, fingerprint: k.fingerprint, key: k.key,
+      created: k.created, expires: Number.isFinite(exp) ? new Date(exp).toISOString() : null, lastUsed: k.lastUsed || null,
+    };
   }
 
   /** Own keys; admins may list another user's keys (?user=name) or all (?user=*). */
@@ -60,24 +67,35 @@ class SshKeys {
       if (identity.role !== 'admin') throw new HttpError(403, 'only admin can list keys of other users');
       return all.filter((k) => user === '*' || k.user === user).map((k) => this.view(k));
     }
-    return all.filter((k) => k.user === identity.name).map((k) => this.view(k));
+    return all.filter((k) => this.app.auth.owns(identity, k)).map((k) => this.view(k));
   }
 
   add(identity, body = {}) {
     if (identity.readonly) throw new HttpError(403, 'read-only tokens cannot add keys');
-    const owner = body.user && body.user !== identity.name ? body.user : identity.name;
-    if (owner !== identity.name && identity.role !== 'admin') throw new HttpError(403, 'only admin can add keys for other users');
+    const c = this.app.config;
+    const own = !body.user || body.user === identity.name;
+    const owner = own ? identity.name : body.user;
+    if (!own && identity.role !== 'admin') throw new HttpError(403, 'only admin can add keys for other users');
+    // keys for other accounts: the built-in admin or a local user (portal users add their own keys)
+    if (!own && owner !== c.adminUser && !this.app.stores.users.get()[owner]) throw new HttpError(404, `user ${owner} not found (portal accounts add their own keys)`);
+    const source = own ? identity.source || 'local' : owner === c.adminUser ? 'builtin' : 'local';
+    if (source === 'api_token') throw new HttpError(403, 'the api_token cannot own SSH keys - add the key for a user');
     const k = parsePublicKey(body.key);
     if (this.store.get().some((x) => x.fingerprint === k.fingerprint)) throw new HttpError(422, 'key is already in use');
+    const now = Date.now();
     const rec = {
       id: crypto.randomBytes(6).toString('hex'),
       user: owner,
-      role: owner === identity.name ? identity.role : undefined,
+      source,
+      // role snapshot: the ceiling for portal accounts (local accounts always use their current role)
+      role: own ? identity.role : undefined,
       title: String(body.title || k.comment || k.type).slice(0, 100),
       type: k.type,
       key: k.key,
       fingerprint: k.fingerprint,
-      created: new Date().toISOString(),
+      created: new Date(now).toISOString(),
+      // portal accounts: at most RR_PORTAL_CREDENTIAL_TTL_DAYS, and never longer than the token used to add the key
+      expires: source === 'portal' ? new Date(Math.min(now + this.app.auth.portalCredentialTtl() * 1000, own ? this.app.auth.parentExpiry(identity) : Infinity)).toISOString() : null,
     };
     this.store.update((l) => { l.push(rec); });
     this.app.audit(identity, 'ssh-key-add', `${owner} ${rec.fingerprint}`);
@@ -86,7 +104,7 @@ class SshKeys {
 
   remove(identity, id) {
     const rec = this.store.get().find((k) => k.id === id);
-    if (!rec || (rec.user !== identity.name && identity.role !== 'admin')) throw new HttpError(404, `key ${id} not found`);
+    if (!rec || (!this.app.auth.owns(identity, rec) && identity.role !== 'admin')) throw new HttpError(404, `key ${id} not found`);
     this.store.update((l) => l.filter((k) => k.id !== id));
     this.app.audit(identity, 'ssh-key-delete', `${rec.user} ${rec.fingerprint}`);
     return { ok: true };
@@ -98,13 +116,11 @@ class SshKeys {
     return this.store.get().find((k) => k.fingerprint === fp) || null;
   }
 
-  /** Identity of the key owner (current role of local users, the stored role of portal users). */
+  /** Identity of the key owner, null when the key expired or grants nothing (see Auth.credentialIdentity). */
   identity(rec) {
-    const c = this.app.config;
-    const u = this.app.stores.users.get()[rec.user];
-    const role = rec.user === c.adminUser ? 'admin' : u ? u.role : rec.role;
-    if (!role) return null;
-    return { name: rec.user, role, via: 'ssh-key', keyId: rec.id };
+    const id = this.app.auth.credentialIdentity(rec);
+    if (!id) return null;
+    return { ...id, via: 'ssh-key', keyId: rec.id };
   }
 
   touch(rec) {

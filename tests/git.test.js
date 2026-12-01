@@ -83,6 +83,16 @@ test('git: push creates the repository, clone works anonymously, permissions are
   r = await git(['push', `${auth('rd', 'rdpass')}/git/team/demo.git`, 'main'], src);
   assert.notStrictEqual(r.code, 0, 'reader push must fail');
   assert.match(r.out, /403/);
+  // auto-create only without a namespace or in the pusher's own: "team/" is not pub's
+  r = await git(['push', `${auth('pub', 'pubpass')}/git/team/demo.git`, 'main', '--tags'], src);
+  assert.notStrictEqual(r.code, 0, 'a publisher cannot create repositories in another namespace');
+  assert.match(r.out, /403/);
+  r = await git(['push', `${auth('pub', 'pubpass')}/git/pub/demo.git`, 'main'], src);
+  assert.strictEqual(r.code, 0, `own namespace: ${r.out}`);
+  assert.strictEqual((await api('GET', `/repos/git/git/${encodeURIComponent('pub/demo')}`)).json.owner, 'pub');
+  assert.strictEqual((await api('DELETE', `/repos/git/git/${encodeURIComponent('pub/demo')}`)).status, 200);
+  assert.strictEqual((await api('POST', '/repos/git/git', { name: 'team/demo' })).status, 201);
+  assert.strictEqual((await api('PUT', `/repos/git/git/${encodeURIComponent('team/demo')}/access`, { collaborators: { pub: 'write' } })).status, 200);
   r = await git(['push', `${auth('pub', 'pubpass')}/git/team/demo.git`, 'main', '--tags'], src);
   assert.strictEqual(r.code, 0, r.out);
 

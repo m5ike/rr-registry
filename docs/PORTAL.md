@@ -23,6 +23,57 @@ docker login registry.example.com                          # or docker-registry.
 git clone https://git-registry.example.com/tym/projekt.git # = https://registry.example.com/git/tym/projekt.git
 ```
 
+## Single sign-on, roles and ownership
+
+The portal starts the registry with `PORTAL_IDENTITY_KEY`; its gateway signs the logged-in user and the role the
+portal granted in this app (`X-Portal-Identity`). The manifest sets `"entry": "/admin/"`, so the portal opens the
+app in the web administration, where a portal user is signed in without a login form (a stale stored token falls
+back to the portal identity). CLI clients (`npm login`, `docker login`, git over HTTPS) use the portal user name and
+password, checked against the portal. Anonymous visitors (`auth.require: none`) see public data only: the homepage
+and `GET /api/v1/status` list and count only repositories they may read; private repository names, access lists
+(`acl`) and storage paths are never shown to non-administrators.
+
+| Portal role | Registry | What it may do |
+|---|---|---|
+| **Administrator** (`admin`, `adminRole`) | `admin` | everything: repositories, users, tokens, settings, routes, webhooks; change, delete and hand over **any** package, image, file entry or git repository |
+| **Publisher** (`publisher`) | `publisher` | read everything it may read; publish and change **only its own** items (it is the owner, or the owner made it a maintainer / collaborator); create new packages, images, top-level file entries, and git repositories without a namespace or in its own (`<user>/x`) |
+| **Reader** (`reader`, `defaultRole`) | `reader` | read / pull / clone only |
+
+**Ownership** (recorded from the release that introduced it on):
+
+| Type | Item | Owner | Write needs |
+|---|---|---|---|
+| npm | package | the first publisher; `maintainers` of the packument (`npm owner ls/add/rm`) | maintainer or admin: new versions, unpublish, version delete, deprecate, dist-tags |
+| docker | image name within a docker repository (`team/app`) | the first pusher (`<data>/repos/<repo>/_owners.json`) | owner / maintainer or admin: push, tag and manifest delete |
+| generic | **top-level entry** of the tree: `/myapp/1.0/a.tgz` belongs to `myapp`, `/notes.txt` to `notes.txt` | the first uploader (`<data>/repos/<repo>/.rr-owners.json`, hidden from clients) | owner / maintainer or admin: upload / overwrite / delete anything below the entry; deleting the whole entry releases it |
+| git | repository | `meta.owner` (`<owner>/…` from the name, else the creator) | owner, collaborators (`write` / `admin`) or admin – other publishers only read public repositories |
+
+* **Existing items without an owner** (published before ownership was recorded, or with an empty maintainer list) belong to
+  administrators: publishers cannot change them until an administrator assigns an owner. Administrators publishing into
+  an existing item never take it over.
+* Owners are managed with `GET /api/v1/repos/<repo>/owners?item=<name>` and
+  `PUT /api/v1/repos/<repo>/owners {item, owner, maintainers: [...]}` (web UI: *Vlastník a správci* on a package,
+  image or top-level file entry). Administrators set or transfer any owner; an owner adds maintainers and hands its
+  item over; npm maintainers manage the list like `npm owner`. Git repositories keep
+  `PUT …/git/<name>/access {owner, collaborators}`.
+* Owners are matched by user name; local users, portal users and the built-in admin share that name space. The names
+  of the built-in admin (`RR_ADMIN_USER`) and of the API token (`api-token`) never make another account an owner.
+* The web UI hides buttons the user cannot use (delete / deprecate / dist-tags on packages, file upload and delete,
+  image tag delete); the server enforces the same rules for every client.
+
+**Tokens and SSH keys** are bound to a typed identity: `source` = `builtin` (the built-in admin), `local` (a registry
+user), `portal` (a portal account) or `api_token`. A portal account called like the built-in admin or like a local user
+never gets their role or sees their tokens and keys.
+
+* Local users: tokens and keys always use the user's **current** role (a deleted user's credentials stop working).
+* Portal accounts: tokens and keys store the role at issue time as a **ceiling** – the effective role never exceeds it,
+  and every later request of the user with a lower portal role lowers the stored snapshots (a demotion reaches stored
+  credentials; a promotion does not raise them – issue a new token). They **expire after 30 days** at most
+  (`RR_PORTAL_CREDENTIAL_TTL_DAYS`), including `npm login` tokens and tokens requested with `ttl: 0`.
+* Older credentials (no `source`) get the lower of their stored role and the role their name resolves to
+  today; those of portal accounts expire 30 days after they were created.
+* `npm logout` (`DELETE /-/user/token/<token|id>`) needs the token's owner or an admin.
+
 ## Hosts per repository type (1.6.0)
 
 Every repository type that has at least one repository is also served at the root of its own host

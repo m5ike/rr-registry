@@ -15,7 +15,10 @@
 //                                images/<name>/tags/<tag>                 -> digest
 //                                images/<name>/manifests/<hex>.json       -> { mediaType, size, created }
 //                                _uploads/<uuid>  (+ .json)               uploads in progress
+//                                _owners.json                             owner / maintainers per image name
 // Blobs are shared between images; `gc()` removes what no manifest references.
+// Ownership: the first pusher of a new image name owns it; pushes and deletes of an existing image need its
+// owner, a maintainer or an administrator (images from before ownership belong to administrators).
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -23,6 +26,7 @@ const { pipeline } = require('stream/promises');
 const { HttpError, NotFoundLocal, send, sendJson } = require('../util/http');
 const { mkdirp, writeAtomic, readJsonFile, rmrf } = require('../util/store');
 const { checkQuota, assertMutable, invalidate } = require('../policies');
+const { dockerOwners } = require('../owners');
 
 const NAME_RE = /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*$/;
 const TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
@@ -68,6 +72,39 @@ class DockerRepo {
 
   packagePath() {
     return null;
+  }
+
+  // ---------- ownership (per image name) ----------
+  get ownerStore() {
+    return dockerOwners(this.dir);
+  }
+  imageExists(name) {
+    try {
+      return fs.statSync(path.join(this.imageDir(name), 'manifests')).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+  ownership(name) {
+    const r = this.ownerStore.get(name);
+    return { item: name, owner: r ? r.owner : null, maintainers: r ? r.maintainers : [], owners: this.ownerStore.owners(name) };
+  }
+  /** May `identity` push to / delete from image `name`? New names are free for any publisher. */
+  canWrite(identity, name) {
+    const auth = this.app.auth;
+    if (!identity || !auth.can(identity, 'publish', this.conf)) return false;
+    if (identity.role === 'admin') return true;
+    const owners = this.ownerStore.owners(name);
+    if (!owners.length && !this.imageExists(name)) return true;
+    return auth.isOwner(identity, owners);
+  }
+  requireWrite(identity, name) {
+    if (this.canWrite(identity, name)) return;
+    try {
+      this.app.auth.requireOwner(identity, this.conf, this.ownerStore.owners(name), `image ${name}`);
+    } catch (e) {
+      throw new RegistryError(e.status, e.status === 401 ? 'UNAUTHORIZED' : 'DENIED', e.message);
+    }
   }
 
   // ---------- storage ----------
@@ -164,7 +201,8 @@ class DockerRepo {
         } catch { /* ignore */ }
       }
       const latest = tags.includes('latest') ? this.resolve(name, 'latest') : tags.length ? this.resolve(name, tags[tags.length - 1]) : null;
-      return { name, tags: tags.length, size: latest ? this.imageSize(latest.digest) : 0, updated: updated ? updated.toISOString() : null };
+      const o = this.ownership(name);
+      return { name, tags: tags.length, size: latest ? this.imageSize(latest.digest) : 0, updated: updated ? updated.toISOString() : null, owner: o.owner, maintainers: o.maintainers };
     });
   }
   tagDetails(name) {
@@ -303,9 +341,11 @@ class DockerRepo {
     res.setHeader('docker-distribution-api-version', 'registry/2.0');
     const method = req.method;
     const read = () => this.app.auth.require(req, 'read', this.conf);
+    let name = null;
     const push = () => {
       const id = this.app.auth.require(req, 'publish', this.conf);
       if (this.conf.allowPublish === false) throw new RegistryError(403, 'DENIED', 'pushing to this repository is disabled');
+      if (name) this.requireWrite(id, name);
       if (method !== 'DELETE') {
         try { checkQuota(this, Number(req.headers['content-length']) || 0); } catch (e) { throw new RegistryError(e.status, 'DENIED', e.message); }
       }
@@ -329,7 +369,7 @@ class DockerRepo {
     }
     const m = /^\/(.+?)\/(blobs\/uploads\/?([^/]*)|blobs\/([^/]+)|manifests\/([^/]+)|tags\/list)$/.exec(p);
     if (!m) throw new RegistryError(404, 'NAME_UNKNOWN', 'unknown endpoint');
-    const name = m[1];
+    name = m[1];
     this.imageDir(name); // validates the name
     const loc = (sub) => `/v2/${name}/${sub}`;
 
@@ -483,9 +523,11 @@ class DockerRepo {
         }
         const bfile = this.blobFile(digest);
         if (!fs.existsSync(bfile)) writeAtomic(bfile, body);
+        const fresh = !this.imageExists(name) && !this.ownerStore.get(name);
         const dir = this.imageDir(name);
         writeAtomic(path.join(dir, 'manifests', `${digest.slice(7)}.json`), JSON.stringify({ mediaType, size: body.length, created: new Date().toISOString() }));
         if (!DIGEST_RE.test(ref)) writeAtomic(path.join(dir, 'tags', ref), digest);
+        if (fresh) this.ownerStore.claim(name, id, this.app.auth);
         this.app.audit(id, 'docker-push', `${this.conf.name}/${name}:${ref}`);
         invalidate(this);
         this.app.events.emit('docker.push', { repo: this.conf.name, name, ref, digest, mediaType }, id);

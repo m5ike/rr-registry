@@ -82,6 +82,9 @@ test.before(async () => {
   await ok(['checkout', '-q', '-b', 'conflict', 'main'], src);
   await commit('conflicting work', { 'a.txt': 'uno\n2\n3\n' });
   await ok(['checkout', '-q', 'main'], src);
+  // "team/pr" is outside pub's namespace: an admin creates it and makes pub a collaborator (ownership rules)
+  assert.strictEqual((await api('POST', '/repos/git/git', { name: 'team/pr' })).status, 201);
+  assert.strictEqual((await api('PUT', `${R}/access`, { collaborators: { pub: 'write' } })).status, 200);
   await ok(['push', '-q', pushUrl(), 'main', 'feature', 'conflict'], src);
 });
 
@@ -444,13 +447,14 @@ test('git pulls: permissions - readers and read-only tokens cannot write', { ski
 });
 
 test('git pulls: names with several slashes', { skip: !hasGit }, async () => {
-  const name = 'a/b/c';
+  // in the pusher's own namespace - auto-create never creates repositories in another user's
+  const name = 'pub/b/c';
   await ok(['push', '-q', pushUrl(name), 'main', 'sq'], src);
   const P = `/repos/git/git/${encodeURIComponent(name)}`;
   let r = await api('POST', `${P}/pulls`, { title: 'deep', head: 'sq', base: 'main' });
   assert.strictEqual(r.status, 201, r.text);
   assert.strictEqual(r.json.number, 1, 'own number sequence per git repository');
-  assert.strictEqual(r.json.html_url, `${base}/admin/#/git/git/a/b/c/pulls/1`);
+  assert.strictEqual(r.json.html_url, `${base}/admin/#/git/git/pub/b/c/pulls/1`);
   assert.strictEqual((await api('GET', `${P}/pulls?head=x:sq`)).json.length, 1);
   assert.strictEqual((await api('GET', `${P}/pulls/1`)).json.mergeable_state, 'clean');
   assert.strictEqual((await api('POST', `${P}/issues/1/comments`, { body: 'hi' })).status, 201);

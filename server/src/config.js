@@ -35,6 +35,8 @@ function loadConfig(overrides = {}) {
     adminUser: env.RR_ADMIN_USER || 'admin',
     adminPassword: env.RR_ADMIN_PASSWORD || 'admin',
     apiToken: env.RR_API_TOKEN || '',
+    // tokens and SSH keys of AI Tools Portal accounts expire after at most this many days
+    portalCredentialTtlDays: Number(env.RR_PORTAL_CREDENTIAL_TTL_DAYS) > 0 ? Number(env.RR_PORTAL_CREDENTIAL_TTL_DAYS) : 30,
     defaultRepo: env.RR_DEFAULT_REPO || 'npm',
     upstream: env.RR_UPSTREAM !== undefined ? env.RR_UPSTREAM : 'https://registry.npmjs.org',
     cacheTtl: Number(env.RR_CACHE_TTL || 300),
